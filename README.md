@@ -12,6 +12,7 @@ DEC Loaded is an Android application designed to provide comprehensive file mana
 - File search and sorting
 - Multimedia and document management
 - Archive management
+- detect recent files
 
 ### 2. DEC Eraser
 
