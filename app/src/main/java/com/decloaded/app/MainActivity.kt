@@ -49,6 +49,8 @@ private val DeepTeal = Color(0xFF073F43)
 private val Navy = Color(0xFF071B55)
 private val Orange = Color(0xFFFFA726)
 private val PageBackground = Color(0xFFF3F6F5)
+private val DarkBackground = Color(0xFF10191A)
+private val DarkSurface = Color(0xFF1B292A)
 
 data class MediaFile(
     val name: String,
@@ -70,28 +72,51 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun DECLoadedApp() {
+    val context = LocalContext.current
+    val preferences = remember {
+        context.getSharedPreferences("dec_loaded_settings", Context.MODE_PRIVATE)
+    }
     var selectedTab by remember { mutableIntStateOf(0) }
-
-    MaterialTheme(
-        colorScheme = lightColorScheme(
+    var themeMode by remember { mutableStateOf(preferences.getString("theme_mode", "System") ?: "System") }
+    val systemDark = androidx.compose.foundation.isSystemInDarkTheme()
+    val darkTheme = when (themeMode) {
+        "Dark" -> true
+        "Light" -> false
+        else -> systemDark
+    }
+    val colors = if (darkTheme) {
+        darkColorScheme(
+            primary = Color(0xFF80CBC4),
+            secondary = Orange,
+            background = DarkBackground,
+            surface = DarkSurface,
+            onBackground = Color(0xFFE8F0EF),
+            onSurface = Color(0xFFE8F0EF)
+        )
+    } else {
+        lightColorScheme(
             primary = DeepTeal,
             secondary = Orange,
-            background = PageBackground
+            background = PageBackground,
+            surface = Color.White,
+            onBackground = Color(0xFF172323),
+            onSurface = Color(0xFF172323)
         )
-    ) {
-        Scaffold(
-            containerColor = PageBackground,
-            bottomBar = {
-                NavigationBar(containerColor = Color.White) {
-                    val tabs = listOf("Home", "Files", "DEC Eraser", "Insights")
-                    val icons = listOf("⌂", "▤", "✦", "◉")
+    }
 
+    MaterialTheme(colorScheme = colors) {
+        Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
+            bottomBar = {
+                NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                    val tabs = listOf("Home", "Files", "Eraser", "Insights", "Settings")
+                    val icons = listOf("⌂", "▤", "✦", "◉", "⚙")
                     tabs.forEachIndexed { index, label ->
                         NavigationBarItem(
                             selected = selectedTab == index,
                             onClick = { selectedTab = index },
                             icon = { Text(icons[index], fontSize = 21.sp) },
-                            label = { Text(label) }
+                            label = { Text(label, fontSize = 10.sp) }
                         )
                     }
                 }
@@ -107,6 +132,15 @@ fun DECLoadedApp() {
                 1 -> FileManagerScreen(Modifier.padding(padding))
                 2 -> EraserScreen(Modifier.padding(padding))
                 3 -> InsightsScreen(Modifier.padding(padding))
+                4 -> SettingsScreen(
+                    modifier = Modifier.padding(padding),
+                    themeMode = themeMode,
+                    onThemeModeChange = {
+                        themeMode = it
+                        preferences.edit().putString("theme_mode", it).apply()
+                    },
+                    onOpenFiles = { selectedTab = 1 }
+                )
             }
         }
     }
@@ -126,7 +160,7 @@ fun HomeScreen(
         item {
             Text(
                 "DEC LOADED",
-                color = DeepTeal,
+                color = MaterialTheme.colorScheme.primary,
                 fontSize = 27.sp,
                 fontWeight = FontWeight.ExtraBold
             )
@@ -158,7 +192,7 @@ fun HomeScreen(
         }
 
         item {
-            Text("YOUR TOOLS", color = DeepTeal, fontWeight = FontWeight.Bold)
+            Text("YOUR TOOLS", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
         }
 
         item {
@@ -207,7 +241,7 @@ fun FeatureCard(
         onClick = onClick,
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = Color.White),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         elevation = CardDefaults.cardElevation(2.dp)
     ) {
         Row(
@@ -217,7 +251,7 @@ fun FeatureCard(
             Text(symbol, color = Orange, fontSize = 27.sp)
             Spacer(Modifier.width(16.dp))
             Column {
-                Text(title, color = DeepTeal, fontWeight = FontWeight.Bold)
+                Text(title, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(4.dp))
                 Text(description, color = Color.Gray, fontSize = 13.sp)
             }
@@ -227,6 +261,285 @@ fun FeatureCard(
 
 @Composable
 fun FileManagerScreen(modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    val preferences = remember {
+        context.getSharedPreferences("dec_loaded_settings", Context.MODE_PRIVATE)
+    }
+    val dualPane = preferences.getBoolean("dual_pane_enabled", false)
+    if (dualPane) DualPaneFileManagerScreen(modifier) else SinglePaneFileManagerScreen(modifier)
+}
+
+@Composable
+fun SettingsScreen(
+    modifier: Modifier = Modifier,
+    themeMode: String,
+    onThemeModeChange: (String) -> Unit,
+    onOpenFiles: () -> Unit
+) {
+    val context = LocalContext.current
+    val preferences = remember {
+        context.getSharedPreferences("dec_loaded_settings", Context.MODE_PRIVATE)
+    }
+    var dualPane by remember { mutableStateOf(preferences.getBoolean("dual_pane_enabled", false)) }
+    var rememberFolders by remember { mutableStateOf(preferences.getBoolean("remember_folders", true)) }
+    var showHidden by remember { mutableStateOf(preferences.getBoolean("show_hidden", false)) }
+    var showExtensions by remember { mutableStateOf(preferences.getBoolean("show_extensions", true)) }
+    var defaultSort by remember { mutableStateOf(preferences.getString("sort_by", "Date") ?: "Date") }
+
+    Column(
+        modifier = modifier.fillMaxSize().padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text("SETTINGS", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Text("Personalise DEC Loaded", color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f))
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            item {
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Appearance", fontWeight = FontWeight.Bold)
+                        Text("Choose how DEC Loaded looks.", color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f), fontSize = 12.sp)
+                        listOf("System", "Light", "Dark").forEach { option ->
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { onThemeModeChange(option) }) {
+                                RadioButton(selected = themeMode == option, onClick = { onThemeModeChange(option) })
+                                Text(when (option) { "System" -> "Follow device setting"; else -> "$option mode" })
+                            }
+                        }
+                    }
+                }
+            }
+            item {
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("File manager", fontWeight = FontWeight.Bold)
+                        SettingSwitch("Dual-pane layout", "Browse two folders side by side.", dualPane) {
+                            dualPane = it
+                            preferences.edit().putBoolean("dual_pane_enabled", it).apply()
+                        }
+                        SettingSwitch("Remember folder locations", "Restore the last folder in each pane when you reopen DEC Loaded.", rememberFolders) {
+                            rememberFolders = it
+                            val editor = preferences.edit().putBoolean("remember_folders", it)
+                            if (!it) editor.remove("folder_tree_uri").remove("last_folder_uri")
+                                .remove("left_tree_uri").remove("left_folder_uri")
+                                .remove("right_tree_uri").remove("right_folder_uri")
+                            editor.apply()
+                        }
+                        SettingSwitch("Show hidden files", "Include files and folders whose names begin with a dot.", showHidden) {
+                            showHidden = it
+                            preferences.edit().putBoolean("show_hidden", it).apply()
+                        }
+                        SettingSwitch("Show file extensions", "Keep extensions visible in file names.", showExtensions) {
+                            showExtensions = it
+                            preferences.edit().putBoolean("show_extensions", it).apply()
+                        }
+                        Text("Default sorting", fontWeight = FontWeight.Medium)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("Name", "Date", "Size").forEach { option ->
+                                FilterChip(selected = defaultSort == option, onClick = {
+                                    defaultSort = option
+                                    preferences.edit().putString("sort_by", option).apply()
+                                }, label = { Text(option) })
+                            }
+                        }
+                    }
+                }
+            }
+            item {
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("About DEC Loaded", fontWeight = FontWeight.Bold)
+                        Text("DEC Loaded • Developed by DEC Research Hub", fontSize = 13.sp)
+                        Text("Your files. Your space. Your control.", color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f), fontSize = 12.sp)
+                        OutlinedButton(onClick = onOpenFiles) { Text("Open file manager") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SettingSwitch(title: String, description: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, fontWeight = FontWeight.Medium)
+            Text(description, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+fun DualPaneFileManagerScreen(modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    val resolver = context.contentResolver
+    val preferences = remember { context.getSharedPreferences("dec_loaded_settings", Context.MODE_PRIVATE) }
+    var leftTree by remember { mutableStateOf<Uri?>(null) }
+    var leftFolder by remember { mutableStateOf<Uri?>(null) }
+    var rightTree by remember { mutableStateOf<Uri?>(null) }
+    var rightFolder by remember { mutableStateOf<Uri?>(null) }
+    var leftFiles by remember { mutableStateOf(emptyList<MediaFile>()) }
+    var rightFiles by remember { mutableStateOf(emptyList<MediaFile>()) }
+    var leftSelected by remember { mutableStateOf<Uri?>(null) }
+    var rightSelected by remember { mutableStateOf<Uri?>(null) }
+    var refresh by remember { mutableIntStateOf(0) }
+    val scope = rememberCoroutineScope()
+
+    fun savePane(side: String, tree: Uri, folder: Uri) {
+        if (preferences.getBoolean("remember_folders", true)) {
+            preferences.edit().putString("${side}_tree_uri", tree.toString())
+                .putString("${side}_folder_uri", folder.toString()).apply()
+        }
+    }
+    fun restorePane(side: String): Pair<Uri?, Uri?> {
+        if (!preferences.getBoolean("remember_folders", true)) return null to null
+        val tree = preferences.getString("${side}_tree_uri", null)?.let(Uri::parse)
+        val folder = preferences.getString("${side}_folder_uri", null)?.let(Uri::parse)
+        val granted = tree != null && context.contentResolver.persistedUriPermissions.any { it.uri == tree && it.isReadPermission }
+        return if (granted) tree to folder else null to null
+    }
+    val leftPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) try {
+            resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            val folder = DocumentsContract.buildDocumentUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri))
+            leftTree = uri; leftFolder = folder; leftSelected = null; savePane("left", uri, folder); refresh++
+        } catch (_: Exception) { Toast.makeText(context, "Could not access left folder.", Toast.LENGTH_SHORT).show() }
+    }
+    val rightPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) try {
+            resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            val folder = DocumentsContract.buildDocumentUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri))
+            rightTree = uri; rightFolder = folder; rightSelected = null; savePane("right", uri, folder); refresh++
+        } catch (_: Exception) { Toast.makeText(context, "Could not access right folder.", Toast.LENGTH_SHORT).show() }
+    }
+    LaunchedEffect(Unit) {
+        val l = restorePane("left"); leftTree = l.first; leftFolder = l.second
+        val r = restorePane("right"); rightTree = r.first; rightFolder = r.second
+    }
+    LaunchedEffect(leftTree, leftFolder, rightTree, rightFolder, refresh) {
+        val loadedLeft = withContext(Dispatchers.IO) { if (leftTree != null && leftFolder != null) loadFolderFiles(context, leftTree!!, leftFolder!!, "All") else emptyList() }
+        val loadedRight = withContext(Dispatchers.IO) { if (rightTree != null && rightFolder != null) loadFolderFiles(context, rightTree!!, rightFolder!!, "All") else emptyList() }
+        val sort = preferences.getString("sort_by", "Date") ?: "Date"
+        fun sorted(files: List<MediaFile>) = when (sort) {
+            "Name" -> files.sortedWith(compareBy<MediaFile> { !it.isDirectory }.thenBy { it.name.lowercase(Locale.getDefault()) })
+            "Size" -> files.sortedByDescending { it.size }
+            else -> files.sortedWith(compareBy<MediaFile> { !it.isDirectory }.thenByDescending { it.date })
+        }
+        leftFiles = sorted(loadedLeft)
+        rightFiles = sorted(loadedRight)
+    }
+
+    fun goUp(fromLeft: Boolean) {
+        val tree = if (fromLeft) leftTree else rightTree
+        val folder = if (fromLeft) leftFolder else rightFolder
+        if (tree == null || folder == null) return
+        try {
+            val rootId = DocumentsContract.getTreeDocumentId(tree)
+            val currentId = DocumentsContract.getDocumentId(folder)
+            if (currentId == rootId) return
+            val parentId = currentId.substringBeforeLast('/', rootId).ifBlank { rootId }
+            val parent = DocumentsContract.buildDocumentUriUsingTree(tree, parentId)
+            if (fromLeft) leftFolder = parent else rightFolder = parent
+            savePane(if (fromLeft) "left" else "right", tree, parent)
+            if (fromLeft) leftSelected = null else rightSelected = null
+            refresh++
+        } catch (_: Exception) {
+            Toast.makeText(context, "Unable to open parent folder.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    suspend fun transfer(fromLeft: Boolean, move: Boolean) {
+        val source = if (fromLeft) leftSelected else rightSelected
+        val sourceParent = if (fromLeft) leftFolder else rightFolder
+        val destination = if (fromLeft) rightFolder else leftFolder
+        if (source == null || sourceParent == null || destination == null) {
+            Toast.makeText(context, "Choose a file and make sure both folders are open.", Toast.LENGTH_SHORT).show(); return
+        }
+        val result = withContext(Dispatchers.IO) {
+            try {
+                if (move) DocumentsContract.moveDocument(resolver, source, sourceParent, destination)
+                else DocumentsContract.copyDocument(resolver, source, destination)
+            } catch (_: Exception) { null }
+        }
+        if (result != null) {
+            leftSelected = null; rightSelected = null; refresh++
+            Toast.makeText(context, if (move) "File moved." else "File copied.", Toast.LENGTH_SHORT).show()
+        } else Toast.makeText(context, "This folder provider does not support that operation.", Toast.LENGTH_LONG).show()
+    }
+
+    Column(modifier.fillMaxSize().padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("DUAL-PANE FILE MANAGER", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
+            Text("Change layout in Settings", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { leftPicker.launch(null) }, modifier = Modifier.weight(1f)) { Text("Left folder", fontSize = 11.sp) }
+            Button(onClick = { rightPicker.launch(null) }, modifier = Modifier.weight(1f)) { Text("Right folder", fontSize = 11.sp) }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { scope.launch { transfer(true, false) } }, enabled = leftSelected != null && rightFolder != null, modifier = Modifier.weight(1f)) { Text("Copy →", fontSize = 11.sp) }
+            OutlinedButton(onClick = { scope.launch { transfer(true, true) } }, enabled = leftSelected != null && rightFolder != null, modifier = Modifier.weight(1f)) { Text("Move →", fontSize = 11.sp) }
+            OutlinedButton(onClick = { scope.launch { transfer(false, false) } }, enabled = rightSelected != null && leftFolder != null, modifier = Modifier.weight(1f)) { Text("← Copy", fontSize = 11.sp) }
+            OutlinedButton(onClick = { scope.launch { transfer(false, true) } }, enabled = rightSelected != null && leftFolder != null, modifier = Modifier.weight(1f)) { Text("← Move", fontSize = 11.sp) }
+        }
+        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            DualPaneColumn("LEFT", leftFiles, leftSelected, { leftSelected = it }, { file ->
+                if (file.isDirectory && leftTree != null) { leftFolder = file.uri; savePane("left", leftTree!!, file.uri); leftSelected = null; refresh++ }
+                else openMediaFile(context, file)
+            }, { goUp(true) }, Modifier.weight(1f))
+            VerticalDivider()
+            DualPaneColumn("RIGHT", rightFiles, rightSelected, { rightSelected = it }, { file ->
+                if (file.isDirectory && rightTree != null) { rightFolder = file.uri; savePane("right", rightTree!!, file.uri); rightSelected = null; refresh++ }
+                else openMediaFile(context, file)
+            }, { goUp(false) }, Modifier.weight(1f))
+        }
+        Text("Select one file, then copy or move it to the folder open in the opposite pane. Android folder providers may restrict transfers.", fontSize = 10.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f))
+    }
+}
+
+@Composable
+fun DualPaneColumn(
+    label: String,
+    files: List<MediaFile>,
+    selected: Uri?,
+    onSelect: (Uri?) -> Unit,
+    onOpen: (MediaFile) -> Unit,
+    onUp: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(modifier.fillMaxHeight().background(MaterialTheme.colorScheme.surface, RoundedCornerShape(10.dp)).padding(5.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text(label, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+            TextButton(onClick = onUp, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) { Text("Up", fontSize = 10.sp) }
+        }
+        Text("${files.size} items", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
+        if (files.isEmpty()) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Choose folder", fontSize = 11.sp) }
+        } else {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                items(files, key = { it.uri.toString() }) { file ->
+                    val isSelected = selected == file.uri
+                    Card(
+                        modifier = Modifier.fillMaxWidth().clickable {
+                            if (file.isDirectory) onOpen(file) else onSelect(if (isSelected) null else file.uri)
+                        },
+                        colors = CardDefaults.cardColors(containerColor = if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceVariant)
+                    ) {
+                        Column(Modifier.padding(6.dp)) {
+                            Text(if (file.isDirectory) "📁 ${file.name}" else displayFileName(LocalContext.current, file.name), fontSize = 11.sp, maxLines = 2, fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal)
+                            if (!file.isDirectory) Text(formatFileSize(file.size), fontSize = 9.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SinglePaneFileManagerScreen(modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val resolver = context.contentResolver
     val preferences = remember {
@@ -286,10 +599,12 @@ fun FileManagerScreen(modifier: Modifier = Modifier) {
                 currentFolderUri = rootDocumentUri
                 selectedFiles = emptySet()
 
-                preferences.edit()
-                    .putString("folder_tree_uri", pickedUri.toString())
-                    .putString("last_folder_uri", rootDocumentUri.toString())
-                    .apply()
+                if (preferences.getBoolean("remember_folders", true)) {
+                    preferences.edit()
+                        .putString("folder_tree_uri", pickedUri.toString())
+                        .putString("last_folder_uri", rootDocumentUri.toString())
+                        .apply()
+                }
 
                 reloadKey++
                 Toast.makeText(context, "Folder access granted.", Toast.LENGTH_SHORT).show()
@@ -386,8 +701,8 @@ fun FileManagerScreen(modifier: Modifier = Modifier) {
     LaunchedEffect(Unit) {
         sortBy = preferences.getString("sort_by", "Date") ?: "Date"
 
-        val savedTree = preferences.getString("folder_tree_uri", null)
-        val savedFolder = preferences.getString("last_folder_uri", null)
+        val savedTree = if (preferences.getBoolean("remember_folders", true)) preferences.getString("folder_tree_uri", null) else null
+        val savedFolder = if (preferences.getBoolean("remember_folders", true)) preferences.getString("last_folder_uri", null) else null
 
         if (savedTree != null && savedFolder != null) {
             try {
@@ -462,7 +777,9 @@ fun FileManagerScreen(modifier: Modifier = Modifier) {
             val parentUri = DocumentsContract.buildDocumentUriUsingTree(activeTree, parentId)
 
             currentFolderUri = parentUri
-            preferences.edit().putString("last_folder_uri", parentUri.toString()).apply()
+            if (preferences.getBoolean("remember_folders", true)) {
+                preferences.edit().putString("last_folder_uri", parentUri.toString()).apply()
+            }
             selectedFiles = emptySet()
             reloadKey++
         } catch (_: Exception) {
@@ -530,7 +847,7 @@ fun FileManagerScreen(modifier: Modifier = Modifier) {
     ) {
         Text(
             "DEC FILE MANAGER",
-            color = DeepTeal,
+            color = MaterialTheme.colorScheme.primary,
             fontSize = 22.sp,
             fontWeight = FontWeight.ExtraBold
         )
@@ -595,7 +912,7 @@ fun FileManagerScreen(modifier: Modifier = Modifier) {
         ) {
             Text(
                 "${displayedFiles.size} items",
-                color = DeepTeal,
+                color = MaterialTheme.colorScheme.primary,
                 fontWeight = FontWeight.Bold
             )
 
@@ -658,7 +975,7 @@ fun FileManagerScreen(modifier: Modifier = Modifier) {
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("${selectedFiles.size} selected", color = DeepTeal)
+                        Text("${selectedFiles.size} selected", color = MaterialTheme.colorScheme.primary)
                         if (selectedFolderFiles.isNotEmpty()) {
                             TextButton(
                                 onClick = {
@@ -738,9 +1055,9 @@ fun FileManagerScreen(modifier: Modifier = Modifier) {
                         onOpen = {
                             if (file.isDirectory) {
                                 currentFolderUri = file.uri
-                                preferences.edit()
-                                    .putString("last_folder_uri", file.uri.toString())
-                                    .apply()
+                                if (preferences.getBoolean("remember_folders", true)) {
+                                    preferences.edit().putString("last_folder_uri", file.uri.toString()).apply()
+                                }
                                 selectedFiles = emptySet()
                                 reloadKey++
                             } else {
@@ -818,7 +1135,7 @@ fun MediaFileCard(
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = Color.White),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         shape = RoundedCornerShape(13.dp)
     ) {
         Row(
@@ -839,8 +1156,8 @@ fun MediaFileCard(
                 Modifier.weight(1f).clickable { onOpen() }
             ) {
                 Text(
-                    file.name,
-                    color = DeepTeal,
+                    displayFileName(context, file.name),
+                    color = MaterialTheme.colorScheme.onSurface,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1
                 )
@@ -916,7 +1233,7 @@ fun MediaThumbnail(file: MediaFile) {
                 ),
             contentAlignment = Alignment.Center
         ) {
-            Text(symbol, color = DeepTeal, fontSize = 25.sp)
+            Text(symbol, color = MaterialTheme.colorScheme.primary, fontSize = 25.sp)
         }
     }
 }
@@ -1045,6 +1362,8 @@ fun loadFolderFiles(
                 val mime = cursor.getString(mimeColumn) ?: "*/*"
                 val isDirectory = mime == DocumentsContract.Document.MIME_TYPE_DIR
                 val category = if (isDirectory) "Folders" else classifyFile(name, mime)
+                val showHidden = context.getSharedPreferences("dec_loaded_settings", Context.MODE_PRIVATE).getBoolean("show_hidden", false)
+                if (!showHidden && name.startsWith(".")) continue
 
                 if (filter != "All" && filter != category) continue
 
@@ -1111,7 +1430,7 @@ fun EraserScreen(modifier: Modifier = Modifier) {
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text("DEC ERASER", color = DeepTeal, fontSize = 27.sp, fontWeight = FontWeight.ExtraBold)
+        Text("DEC ERASER", color = MaterialTheme.colorScheme.primary, fontSize = 27.sp, fontWeight = FontWeight.ExtraBold)
         Spacer(Modifier.height(12.dp))
         Text("Choose your cleaning experience.", color = Color.Gray)
         Spacer(Modifier.height(24.dp))
@@ -1136,13 +1455,20 @@ fun InsightsScreen(modifier: Modifier = Modifier) {
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text("STORAGE INSIGHTS", color = DeepTeal, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+        Text("STORAGE INSIGHTS", color = MaterialTheme.colorScheme.primary, fontSize = 24.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(12.dp))
         Text(
             "Storage analysis and large-file discovery will be added in a later update.",
             color = Color.Gray
         )
     }
+}
+
+fun displayFileName(context: Context, name: String): String {
+    val showExtensions = context.getSharedPreferences("dec_loaded_settings", Context.MODE_PRIVATE)
+        .getBoolean("show_extensions", true)
+    return if (showExtensions || (name.startsWith(".") && name.indexOf('.', 1) < 0)) name
+    else name.substringBeforeLast('.', name)
 }
 
 fun formatFileSize(size: Long): String {
