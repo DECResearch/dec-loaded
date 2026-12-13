@@ -1,4 +1,3 @@
-
 package com.decloaded.app
 
 import android.Manifest
@@ -11,6 +10,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -21,9 +21,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -53,7 +55,9 @@ data class MediaFile(
     val date: Long,
     val uri: Uri,
     val mimeType: String,
-    val category: String
+    val category: String,
+    val isDirectory: Boolean = false,
+    val source: String = "media"
 )
 
 class MainActivity : ComponentActivity() {
@@ -224,18 +228,19 @@ fun FeatureCard(
 fun FileManagerScreen(modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val resolver = context.contentResolver
+    val preferences = remember {
+        context.getSharedPreferences("dec_loaded_settings", Context.MODE_PRIVATE)
+    }
 
     var selectedFilter by remember { mutableStateOf("All") }
     var selectedFiles by remember { mutableStateOf(setOf<Uri>()) }
-    var mediaFiles by remember { mutableStateOf(emptyList<MediaFile>()) }
+    var displayedFiles by remember { mutableStateOf(emptyList<MediaFile>()) }
     var permissionGranted by remember { mutableStateOf(hasMediaPermission(context)) }
     var sortBy by remember { mutableStateOf("Date") }
     var sortMenu by remember { mutableStateOf(false) }
     var reloadKey by remember { mutableIntStateOf(0) }
-
-    val preferences = remember {
-        context.getSharedPreferences("dec_loaded_settings", Context.MODE_PRIVATE)
-    }
+    var treeUri by remember { mutableStateOf<Uri?>(null) }
+    var currentFolderUri by remember { mutableStateOf<Uri?>(null) }
 
     val permissions = remember {
         if (Build.VERSION.SDK_INT >= 33) {
@@ -255,52 +260,179 @@ fun FileManagerScreen(modifier: Modifier = Modifier) {
         permissionGranted = hasMediaPermission(context)
     }
 
+    val folderPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { pickedUri ->
+        if (pickedUri != null) {
+            try {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                context.contentResolver.takePersistableUriPermission(pickedUri, flags)
+
+                val rootDocumentId = DocumentsContract.getTreeDocumentId(pickedUri)
+                val rootDocumentUri = DocumentsContract.buildDocumentUriUsingTree(
+                    pickedUri,
+                    rootDocumentId
+                )
+
+                treeUri = pickedUri
+                currentFolderUri = rootDocumentUri
+                selectedFiles = emptySet()
+
+                preferences.edit()
+                    .putString("folder_tree_uri", pickedUri.toString())
+                    .putString("last_folder_uri", rootDocumentUri.toString())
+                    .apply()
+
+                reloadKey++
+                Toast.makeText(context, "Folder access granted.", Toast.LENGTH_SHORT).show()
+            } catch (_: Exception) {
+                Toast.makeText(
+                    context,
+                    "Unable to save access to that folder.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
     val deleteLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             selectedFiles = emptySet()
             reloadKey++
-            Toast.makeText(context, "Selected files deleted.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "Selected media deleted.", Toast.LENGTH_SHORT).show()
         }
     }
 
     LaunchedEffect(Unit) {
         sortBy = preferences.getString("sort_by", "Date") ?: "Date"
+
+        val savedTree = preferences.getString("folder_tree_uri", null)
+        val savedFolder = preferences.getString("last_folder_uri", null)
+
+        if (savedTree != null && savedFolder != null) {
+            try {
+                val candidateTree = Uri.parse(savedTree)
+                val candidateFolder = Uri.parse(savedFolder)
+                val hasGrant = context.contentResolver.persistedUriPermissions.any {
+                    it.uri == candidateTree && it.isReadPermission
+                }
+                if (hasGrant) {
+                    treeUri = candidateTree
+                    currentFolderUri = candidateFolder
+                }
+            } catch (_: Exception) {
+                treeUri = null
+                currentFolderUri = null
+            }
+        }
+
         if (!permissionGranted) permissionLauncher.launch(permissions)
     }
 
-    LaunchedEffect(permissionGranted, selectedFilter, sortBy, reloadKey) {
-        if (permissionGranted) {
-            mediaFiles = withContext(Dispatchers.IO) {
-                loadMediaFiles(context, selectedFilter).let { files ->
-                    when (sortBy) {
-                        "Name" -> files.sortedBy { it.name.lowercase(Locale.getDefault()) }
-                        "Size" -> files.sortedByDescending { it.size }
-                        else -> files.sortedByDescending { it.date }
-                    }
+    LaunchedEffect(
+        permissionGranted,
+        selectedFilter,
+        sortBy,
+        reloadKey,
+        currentFolderUri
+    ) {
+        val loaded = withContext(Dispatchers.IO) {
+            val combined = mutableListOf<MediaFile>()
+
+            if (selectedFilter in listOf("All", "Images", "Videos", "Audio")) {
+                if (permissionGranted) {
+                    combined.addAll(loadMediaFiles(context, selectedFilter))
                 }
             }
-        } else {
-            mediaFiles = emptyList()
+
+            val activeTree = treeUri
+            val activeFolder = currentFolderUri
+            if (activeTree != null && activeFolder != null) {
+                combined.addAll(loadFolderFiles(context, activeTree, activeFolder, selectedFilter))
+            }
+
+            val unique = combined.distinctBy { it.uri.toString() }
+
+            when (sortBy) {
+                "Name" -> unique.sortedWith(
+                    compareBy<MediaFile> { !it.isDirectory }
+                        .thenBy { it.name.lowercase(Locale.getDefault()) }
+                )
+                "Size" -> unique.sortedByDescending { it.size }
+                else -> unique.sortedWith(
+                    compareBy<MediaFile> { !it.isDirectory }
+                        .thenByDescending { it.date }
+                )
+            }
+        }
+
+        displayedFiles = loaded
+    }
+
+    fun goUpOneFolder() {
+        val activeTree = treeUri ?: return
+        val activeFolder = currentFolderUri ?: return
+        try {
+            val rootId = DocumentsContract.getTreeDocumentId(activeTree)
+            val currentId = DocumentsContract.getDocumentId(activeFolder)
+            if (currentId == rootId) return
+
+            val parentId = currentId.substringBeforeLast('/', rootId)
+                .ifBlank { rootId }
+            val parentUri = DocumentsContract.buildDocumentUriUsingTree(activeTree, parentId)
+
+            currentFolderUri = parentUri
+            preferences.edit().putString("last_folder_uri", parentUri.toString()).apply()
+            selectedFiles = emptySet()
+            reloadKey++
+        } catch (_: Exception) {
+            Toast.makeText(context, "Unable to go to the parent folder.", Toast.LENGTH_SHORT).show()
         }
     }
 
     fun deleteSelected() {
-        val targets = mediaFiles.filter { it.uri in selectedFiles }
+        val targets = displayedFiles.filter {
+            it.uri in selectedFiles && !it.isDirectory
+        }
         if (targets.isEmpty()) return
+
+        val folderTargets = targets.filter { it.source == "folder" }
+        val mediaTargets = targets.filter { it.source == "media" }
+
+        var folderDeleted = 0
+        folderTargets.forEach { file ->
+            try {
+                if (DocumentsContract.deleteDocument(resolver, file.uri)) folderDeleted++
+            } catch (_: Exception) {
+                // A provider may refuse deletion; keep processing other selected files.
+            }
+        }
+
+        if (mediaTargets.isEmpty()) {
+            selectedFiles = emptySet()
+            reloadKey++
+            Toast.makeText(
+                context,
+                "$folderDeleted folder item(s) deleted.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
 
         try {
             if (Build.VERSION.SDK_INT >= 30) {
                 val request = MediaStore.createDeleteRequest(
                     resolver,
-                    targets.map { it.uri }
+                    mediaTargets.map { it.uri }
                 )
                 deleteLauncher.launch(
                     IntentSenderRequest.Builder(request.intentSender).build()
                 )
             } else {
-                targets.forEach { resolver.delete(it.uri, null, null) }
+                mediaTargets.forEach { resolver.delete(it.uri, null, null) }
                 selectedFiles = emptySet()
                 reloadKey++
                 Toast.makeText(context, "Delete request completed.", Toast.LENGTH_SHORT).show()
@@ -325,108 +457,179 @@ fun FileManagerScreen(modifier: Modifier = Modifier) {
             fontSize = 22.sp,
             fontWeight = FontWeight.ExtraBold
         )
-        Text("Browse and organise your media.", color = Color.Gray, fontSize = 13.sp)
+        Text("Browse and organise your files.", color = Color.Gray, fontSize = 13.sp)
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
 
-        if (!permissionGranted) {
-            Button(onClick = { permissionLauncher.launch(permissions) }) {
-                Text("Grant media access")
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Button(onClick = { folderPicker.launch(treeUri) }) {
+                Text(if (treeUri == null) "Choose folder" else "Change folder")
             }
-        } else {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                listOf("All", "Images", "Videos", "Audio").forEach { filter ->
-                    FilterChip(
-                        selected = selectedFilter == filter,
-                        onClick = {
-                            selectedFilter = filter
-                            selectedFiles = emptySet()
-                        },
-                        label = { Text(filter, fontSize = 11.sp) }
-                    )
+            if (currentFolderUri != null) {
+                OutlinedButton(onClick = { goUpOneFolder() }) {
+                    Text("Up")
                 }
             }
+        }
 
+        if (currentFolderUri != null) {
+            Text(
+                "Folder access is active • showing this folder's contents",
+                color = Color.Gray,
+                fontSize = 11.sp
+            )
+        } else {
+            Text(
+                "Choose a folder to browse documents and other files.",
+                color = Color.Gray,
+                fontSize = 11.sp
+            )
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            listOf(
+                "All", "Images", "Videos", "Audio",
+                "Documents", "Archives", "APKs"
+            ).forEach { filter ->
+                FilterChip(
+                    selected = selectedFilter == filter,
+                    onClick = {
+                        selectedFilter = filter
+                        selectedFiles = emptySet()
+                    },
+                    label = { Text(filter, fontSize = 11.sp) }
+                )
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                "${displayedFiles.size} items",
+                color = DeepTeal,
+                fontWeight = FontWeight.Bold
+            )
+
+            Box {
+                TextButton(onClick = { sortMenu = true }) {
+                    Text("Sort: $sortBy")
+                }
+                DropdownMenu(
+                    expanded = sortMenu,
+                    onDismissRequest = { sortMenu = false }
+                ) {
+                    listOf("Date", "Name", "Size").forEach { option ->
+                        DropdownMenuItem(
+                            text = { Text(option) },
+                            onClick = {
+                                sortBy = option
+                                preferences.edit().putString("sort_by", option).apply()
+                                sortMenu = false
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        if (!permissionGranted) {
+            TextButton(onClick = { permissionLauncher.launch(permissions) }) {
+                Text("Grant media access to include phone photos, videos and audio")
+            }
+        }
+
+        if (displayedFiles.isNotEmpty()) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text("${mediaFiles.size} files", color = DeepTeal, fontWeight = FontWeight.Bold)
-
-                Box {
-                    TextButton(onClick = { sortMenu = true }) {
-                        Text("Sort: $sortBy")
+                TextButton(
+                    onClick = {
+                        val selectable = displayedFiles
+                            .filterNot { it.isDirectory }
+                            .map { it.uri }
+                            .toSet()
+                        selectedFiles =
+                            if (selectedFiles.containsAll(selectable)) emptySet()
+                            else selectable
                     }
-                    DropdownMenu(
-                        expanded = sortMenu,
-                        onDismissRequest = { sortMenu = false }
-                    ) {
-                        listOf("Date", "Name", "Size").forEach { option ->
-                            DropdownMenuItem(
-                                text = { Text(option) },
-                                onClick = {
-                                    sortBy = option
-                                    preferences.edit().putString("sort_by", option).apply()
-                                    sortMenu = false
-                                }
+                ) {
+                    Text(
+                        if (selectedFiles.isNotEmpty() &&
+                            selectedFiles.containsAll(
+                                displayedFiles.filterNot { it.isDirectory }.map { it.uri }
                             )
+                        ) "Clear selection" else "Select all"
+                    )
+                }
+
+                if (selectedFiles.isNotEmpty()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("${selectedFiles.size} selected", color = DeepTeal)
+                        TextButton(onClick = { deleteSelected() }) {
+                            Text("Delete", color = Color.Red)
                         }
                     }
                 }
             }
+        }
 
-            if (mediaFiles.isNotEmpty()) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    TextButton(
-                        onClick = {
-                            selectedFiles =
-                                if (selectedFiles.size == mediaFiles.size) emptySet()
-                                else mediaFiles.map { it.uri }.toSet()
-                        }
+        if (displayedFiles.isEmpty()) {
+            Box(
+                Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    if (currentFolderUri == null && selectedFilter !in
+                        listOf("All", "Images", "Videos", "Audio")
                     ) {
-                        Text(if (selectedFiles.size == mediaFiles.size) "Clear selection" else "Select all")
-                    }
-
-                    if (selectedFiles.isNotEmpty()) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("${selectedFiles.size} selected", color = DeepTeal)
-                            TextButton(onClick = { deleteSelected() }) {
-                                Text("Delete", color = Color.Red)
+                        "Choose a folder to browse this file category."
+                    } else {
+                        "No files found in this category."
+                    },
+                    color = Color.Gray
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(displayedFiles, key = { it.uri.toString() }) { file ->
+                    MediaFileCard(
+                        file = file,
+                        selected = file.uri in selectedFiles,
+                        onSelect = { checked ->
+                            selectedFiles =
+                                if (checked) selectedFiles + file.uri
+                                else selectedFiles - file.uri
+                        },
+                        onOpen = {
+                            if (file.isDirectory) {
+                                currentFolderUri = file.uri
+                                preferences.edit()
+                                    .putString("last_folder_uri", file.uri.toString())
+                                    .apply()
+                                selectedFiles = emptySet()
+                                reloadKey++
+                            } else {
+                                openMediaFile(context, file)
                             }
                         }
-                    }
-                }
-            }
-
-            if (mediaFiles.isEmpty()) {
-                Box(
-                    Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text("No files found in this category.", color = Color.Gray)
-                }
-            } else {
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(mediaFiles, key = { it.uri.toString() }) { file ->
-                        MediaFileCard(
-                            file = file,
-                            selected = file.uri in selectedFiles,
-                            onSelect = { checked ->
-                                selectedFiles =
-                                    if (checked) selectedFiles + file.uri
-                                    else selectedFiles - file.uri
-                            },
-                            onOpen = { openMediaFile(context, file) }
-                        )
-                    }
+                    )
                 }
             }
         }
@@ -449,7 +652,11 @@ fun MediaFileCard(
             modifier = Modifier.padding(9.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Checkbox(checked = selected, onCheckedChange = onSelect)
+            if (file.isDirectory) {
+                Spacer(Modifier.width(8.dp))
+            } else {
+                Checkbox(checked = selected, onCheckedChange = onSelect)
+            }
 
             MediaThumbnail(file)
 
@@ -465,7 +672,11 @@ fun MediaFileCard(
                     maxLines = 1
                 )
                 Text(
-                    "${formatFileSize(file.size)} • ${formatDate(file.date)}",
+                    if (file.isDirectory) {
+                        "Folder"
+                    } else {
+                        "${formatFileSize(file.size)} • ${formatDate(file.date)}"
+                    },
                     color = Color.Gray,
                     fontSize = 11.sp
                 )
@@ -473,7 +684,7 @@ fun MediaFileCard(
             }
 
             TextButton(onClick = onOpen) {
-                Text("Open")
+                Text(if (file.isDirectory) "Open" else "View")
             }
         }
     }
@@ -489,7 +700,10 @@ fun MediaThumbnail(file: MediaFile) {
     ) {
         value = withContext(Dispatchers.IO) {
             try {
-                if (Build.VERSION.SDK_INT >= 29) {
+                if (!file.isDirectory &&
+                    file.category == "Images" &&
+                    Build.VERSION.SDK_INT >= 29
+                ) {
                     context.contentResolver.loadThumbnail(
                         file.uri,
                         android.util.Size(120, 120),
@@ -509,25 +723,27 @@ fun MediaThumbnail(file: MediaFile) {
             modifier = Modifier.size(58.dp)
         )
     } else {
+        val symbol = when {
+            file.isDirectory -> "📁"
+            file.category == "Images" -> "▧"
+            file.category == "Videos" -> "▶"
+            file.category == "Audio" -> "♫"
+            file.category == "Documents" -> "▤"
+            file.category == "Archives" -> "▣"
+            file.category == "APKs" -> "⬇"
+            else -> "•"
+        }
+
         Box(
             modifier = Modifier
                 .size(58.dp)
                 .background(
-                    if (file.category == "Images") Color(0xFFE5F0EF)
-                    else Color(0xFFFFF0D9),
+                    if (file.isDirectory) Color(0xFFE5F0EF) else Color(0xFFFFF0D9),
                     RoundedCornerShape(10.dp)
                 ),
             contentAlignment = Alignment.Center
         ) {
-            Text(
-                when (file.category) {
-                    "Images" -> "▧"
-                    "Videos" -> "▶"
-                    else -> "♫"
-                },
-                color = DeepTeal,
-                fontSize = 25.sp
-            )
+            Text(symbol, color = DeepTeal, fontSize = 25.sp)
         }
     }
 }
@@ -558,11 +774,12 @@ fun loadMediaFiles(context: Context, filter: String): List<MediaFile> {
         "Images" -> listOf(MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "Images")
         "Videos" -> listOf(MediaStore.Video.Media.EXTERNAL_CONTENT_URI to "Videos")
         "Audio" -> listOf(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI to "Audio")
-        else -> listOf(
+        "All" -> listOf(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "Images",
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI to "Videos",
             MediaStore.Audio.Media.EXTERNAL_CONTENT_URI to "Audio"
         )
+        else -> emptyList()
     }
 
     val projection = arrayOf(
@@ -599,7 +816,8 @@ fun loadMediaFiles(context: Context, filter: String): List<MediaFile> {
                             date = cursor.getLong(dateColumn),
                             uri = uri,
                             mimeType = cursor.getString(mimeColumn) ?: "*/*",
-                            category = category
+                            category = category,
+                            source = "media"
                         )
                     )
                 }
@@ -612,10 +830,96 @@ fun loadMediaFiles(context: Context, filter: String): List<MediaFile> {
     return results
 }
 
+fun loadFolderFiles(
+    context: Context,
+    treeUri: Uri,
+    folderUri: Uri,
+    filter: String
+): List<MediaFile> {
+    val results = mutableListOf<MediaFile>()
+
+    try {
+        val parentDocumentId = DocumentsContract.getDocumentId(folderUri)
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+            treeUri,
+            parentDocumentId
+        )
+
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED
+        )
+
+        context.contentResolver.query(
+            childrenUri,
+            projection,
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            val idColumn = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameColumn = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeColumn = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            val sizeColumn = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+            val dateColumn = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+
+            while (cursor.moveToNext()) {
+                val documentId = cursor.getString(idColumn) ?: continue
+                val name = cursor.getString(nameColumn) ?: "Unknown file"
+                val mime = cursor.getString(mimeColumn) ?: "*/*"
+                val isDirectory = mime == DocumentsContract.Document.MIME_TYPE_DIR
+                val category = if (isDirectory) "Folders" else classifyFile(name, mime)
+
+                if (filter != "All" && filter != category) continue
+
+                val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, documentId)
+
+                results.add(
+                    MediaFile(
+                        name = name,
+                        size = if (isDirectory) 0L else cursor.getLong(sizeColumn).coerceAtLeast(0L),
+                        date = (cursor.getLong(dateColumn).coerceAtLeast(0L) / 1000L),
+                        uri = uri,
+                        mimeType = mime,
+                        category = category,
+                        isDirectory = isDirectory,
+                        source = "folder"
+                    )
+                )
+            }
+        }
+    } catch (_: Exception) {
+        // A provider may restrict a folder or return incomplete metadata.
+    }
+
+    return results
+}
+
+fun classifyFile(name: String, mimeType: String): String {
+    val extension = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+
+    return when {
+        mimeType.startsWith("image/") -> "Images"
+        mimeType.startsWith("video/") -> "Videos"
+        mimeType.startsWith("audio/") -> "Audio"
+        extension in setOf(
+            "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+            "txt", "rtf", "odt", "ods", "odp", "csv"
+        ) -> "Documents"
+        extension in setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz") -> "Archives"
+        extension == "apk" -> "APKs"
+        mimeType == "application/vnd.android.package-archive" -> "APKs"
+        else -> "Other"
+    }
+}
+
 fun openMediaFile(context: Context, file: MediaFile) {
     try {
         val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(file.uri, file.mimeType)
+            setDataAndType(file.uri, file.mimeType.ifBlank { "*/*" })
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(intent)
