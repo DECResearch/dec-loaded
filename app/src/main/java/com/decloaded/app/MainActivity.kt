@@ -628,6 +628,7 @@ fun openMediaFile(context: Context, file: MediaFile) {
 
 @Composable
 fun EraserScreen(modifier: Modifier = Modifier) {
+    val context = LocalContext.current
     Column(
         modifier = modifier.fillMaxSize().padding(24.dp),
         verticalArrangement = Arrangement.Center,
@@ -638,15 +639,15 @@ fun EraserScreen(modifier: Modifier = Modifier) {
         Text("Choose your cleaning experience.", color = Color.Gray)
         Spacer(Modifier.height(24.dp))
         FeatureCard("Sponge", "Review media one item at a time.", "◉") {
-            Toast.makeText(LocalContext.current, "Sponge is being developed.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "Sponge is being developed.", Toast.LENGTH_SHORT).show()
         }
         Spacer(Modifier.height(12.dp))
         FeatureCard("SwipeWipe", "Quick swipe-based media review.", "↔") {
-            Toast.makeText(LocalContext.current, "SwipeWipe is being developed.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "SwipeWipe is being developed.", Toast.LENGTH_SHORT).show()
         }
         Spacer(Modifier.height(12.dp))
         FeatureCard("SwipeLit", "Review duplicates and similar media.", "✦") {
-            Toast.makeText(LocalContext.current, "SwipeLit is being developed.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "SwipeLit is being developed.", Toast.LENGTH_SHORT).show()
         }
     }
 }
