@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -241,6 +242,12 @@ fun FileManagerScreen(modifier: Modifier = Modifier) {
     var reloadKey by remember { mutableIntStateOf(0) }
     var treeUri by remember { mutableStateOf<Uri?>(null) }
     var currentFolderUri by remember { mutableStateOf<Uri?>(null) }
+    var renameTarget by remember { mutableStateOf<MediaFile?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    val coroutineScope = rememberCoroutineScope()
+    val selectedFolderFiles = displayedFiles.filter {
+        it.uri in selectedFiles && it.source == "folder" && !it.isDirectory
+    }
 
     val permissions = remember {
         if (Build.VERSION.SDK_INT >= 33) {
@@ -293,6 +300,76 @@ fun FileManagerScreen(modifier: Modifier = Modifier) {
                     Toast.LENGTH_LONG
                 ).show()
             }
+        }
+    }
+
+    val destinationPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { destinationTree ->
+        if (destinationTree != null) {
+            val operation = preferences.getString("pending_file_operation", null)
+            val sources = displayedFiles.filter {
+                it.uri in selectedFiles && it.source == "folder" && !it.isDirectory
+            }
+            val sourceParent = currentFolderUri
+            try {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                resolver.takePersistableUriPermission(destinationTree, flags)
+                val destinationId = DocumentsContract.getTreeDocumentId(destinationTree)
+                val destinationDocument = DocumentsContract.buildDocumentUriUsingTree(
+                    destinationTree,
+                    destinationId
+                )
+
+                if (sources.isEmpty() || sourceParent == null || operation == null) {
+                    Toast.makeText(context, "Select accessible files first.", Toast.LENGTH_SHORT).show()
+                } else {
+                    coroutineScope.launch {
+                        val completed = withContext(Dispatchers.IO) {
+                            var count = 0
+                            for (file in sources) {
+                                try {
+                                    val result = if (operation == "Move") {
+                                        DocumentsContract.moveDocument(
+                                            resolver,
+                                            file.uri,
+                                            sourceParent,
+                                            destinationDocument
+                                        )
+                                    } else {
+                                        DocumentsContract.copyDocument(
+                                            resolver,
+                                            file.uri,
+                                            destinationDocument
+                                        )
+                                    }
+                                    if (result != null) count++
+                                } catch (_: Exception) {
+                                    // Providers can refuse copy or move for protected files.
+                                }
+                            }
+                            count
+                        }
+                        selectedFiles = emptySet()
+                        reloadKey++
+                        preferences.edit().remove("pending_file_operation").apply()
+                        Toast.makeText(
+                            context,
+                            "$operation completed for $completed of ${sources.size} file(s).",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            } catch (_: Exception) {
+                Toast.makeText(
+                    context,
+                    "Could not access the destination folder.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        } else {
+            preferences.edit().remove("pending_file_operation").apply()
         }
     }
 
@@ -577,11 +654,52 @@ fun FileManagerScreen(modifier: Modifier = Modifier) {
                 }
 
                 if (selectedFiles.isNotEmpty()) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Text("${selectedFiles.size} selected", color = DeepTeal)
+                        if (selectedFolderFiles.isNotEmpty()) {
+                            TextButton(
+                                onClick = {
+                                    if (selectedFolderFiles.size == 1 && selectedFiles.size == 1) {
+                                        renameTarget = selectedFolderFiles.first()
+                                        renameText = selectedFolderFiles.first().name
+                                    } else {
+                                        Toast.makeText(
+                                            context,
+                                            "Select exactly one folder-access file to rename.",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                },
+                                enabled = selectedFolderFiles.size == 1 && selectedFiles.size == 1
+                            ) {
+                                Text("Rename")
+                            }
+                            TextButton(onClick = {
+                                preferences.edit().putString("pending_file_operation", "Copy").apply()
+                                destinationPicker.launch(null)
+                            }) {
+                                Text("Copy")
+                            }
+                            TextButton(onClick = {
+                                preferences.edit().putString("pending_file_operation", "Move").apply()
+                                destinationPicker.launch(null)
+                            }) {
+                                Text("Move")
+                            }
+                        }
                         TextButton(onClick = { deleteSelected() }) {
                             Text("Delete", color = Color.Red)
                         }
+                    }
+                    if (selectedFiles.size > selectedFolderFiles.size) {
+                        Text(
+                            "Copy, move and rename apply to files opened through your chosen folder. MediaStore selections are not included.",
+                            color = Color.Gray,
+                            fontSize = 10.sp
+                        )
                     }
                 }
             }
@@ -633,6 +751,61 @@ fun FileManagerScreen(modifier: Modifier = Modifier) {
                 }
             }
         }
+    }
+
+    val targetToRename = renameTarget
+    if (targetToRename != null) {
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("Rename file") },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    singleLine = true,
+                    label = { Text("New name") }
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val newName = renameText.trim()
+                        if (newName.isBlank() || newName == targetToRename.name) {
+                            renameTarget = null
+                        } else {
+                            coroutineScope.launch {
+                                val renamed = withContext(Dispatchers.IO) {
+                                    try {
+                                        DocumentsContract.renameDocument(
+                                            resolver,
+                                            targetToRename.uri,
+                                            newName
+                                        ) != null
+                                    } catch (_: Exception) {
+                                        false
+                                    }
+                                }
+                                renameTarget = null
+                                selectedFiles = emptySet()
+                                reloadKey++
+                                Toast.makeText(
+                                    context,
+                                    if (renamed) "File renamed." else "Android could not rename this file.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    }
+                ) {
+                    Text("Rename")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 
