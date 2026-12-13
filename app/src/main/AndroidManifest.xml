@@ -11,6 +11,7 @@
 
     <application
         android:allowBackup="false"
+        android:icon="@drawable/drh_icon"
         android:label="DEC Loaded"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
