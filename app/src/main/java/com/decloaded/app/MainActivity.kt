@@ -1133,6 +1133,8 @@ fun MediaFileCard(
     onSelect: (Boolean) -> Unit,
     onOpen: () -> Unit
 ) {
+    val context = LocalContext.current
+
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
