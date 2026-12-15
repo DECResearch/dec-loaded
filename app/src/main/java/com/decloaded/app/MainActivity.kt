@@ -382,9 +382,12 @@ fun DualPaneFileManagerScreen(modifier: Modifier = Modifier) {
     var rightFolder by remember { mutableStateOf<Uri?>(null) }
     var leftFiles by remember { mutableStateOf(emptyList<MediaFile>()) }
     var rightFiles by remember { mutableStateOf(emptyList<MediaFile>()) }
-    var leftSelected by remember { mutableStateOf<Uri?>(null) }
-    var rightSelected by remember { mutableStateOf<Uri?>(null) }
+    var leftSelected by remember { mutableStateOf(setOf<Uri>()) }
+    var rightSelected by remember { mutableStateOf(setOf<Uri>()) }
+    var activePane by remember { mutableStateOf("LEFT") }
     var refresh by remember { mutableIntStateOf(0) }
+    var sortMenu by remember { mutableStateOf(false) }
+    var sortBy by remember { mutableStateOf(preferences.getString("sort_by", "Date") ?: "Date") }
     val scope = rememberCoroutineScope()
 
     fun savePane(side: String, tree: Uri, folder: Uri) {
@@ -397,38 +400,41 @@ fun DualPaneFileManagerScreen(modifier: Modifier = Modifier) {
         if (!preferences.getBoolean("remember_folders", true)) return null to null
         val tree = preferences.getString("${side}_tree_uri", null)?.let(Uri::parse)
         val folder = preferences.getString("${side}_folder_uri", null)?.let(Uri::parse)
-        val granted = tree != null && context.contentResolver.persistedUriPermissions.any { it.uri == tree && it.isReadPermission }
+        val granted = tree != null && resolver.persistedUriPermissions.any { it.uri == tree && it.isReadPermission }
         return if (granted) tree to folder else null to null
     }
     val leftPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) try {
             resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
             val folder = DocumentsContract.buildDocumentUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri))
-            leftTree = uri; leftFolder = folder; leftSelected = null; savePane("left", uri, folder); refresh++
+            leftTree = uri; leftFolder = folder; leftSelected = emptySet(); activePane = "LEFT"
+            savePane("left", uri, folder); refresh++
         } catch (_: Exception) { Toast.makeText(context, "Could not access left folder.", Toast.LENGTH_SHORT).show() }
     }
     val rightPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) try {
             resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
             val folder = DocumentsContract.buildDocumentUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri))
-            rightTree = uri; rightFolder = folder; rightSelected = null; savePane("right", uri, folder); refresh++
+            rightTree = uri; rightFolder = folder; rightSelected = emptySet(); activePane = "RIGHT"
+            savePane("right", uri, folder); refresh++
         } catch (_: Exception) { Toast.makeText(context, "Could not access right folder.", Toast.LENGTH_SHORT).show() }
     }
     LaunchedEffect(Unit) {
         val l = restorePane("left"); leftTree = l.first; leftFolder = l.second
         val r = restorePane("right"); rightTree = r.first; rightFolder = r.second
     }
-    LaunchedEffect(leftTree, leftFolder, rightTree, rightFolder, refresh) {
+    LaunchedEffect(leftTree, leftFolder, rightTree, rightFolder, refresh, sortBy) {
         val loadedLeft = withContext(Dispatchers.IO) { if (leftTree != null && leftFolder != null) loadFolderFiles(context, leftTree!!, leftFolder!!, "All") else emptyList() }
         val loadedRight = withContext(Dispatchers.IO) { if (rightTree != null && rightFolder != null) loadFolderFiles(context, rightTree!!, rightFolder!!, "All") else emptyList() }
-        val sort = preferences.getString("sort_by", "Date") ?: "Date"
-        fun sorted(files: List<MediaFile>) = when (sort) {
+        fun sorted(files: List<MediaFile>) = when (sortBy) {
             "Name" -> files.sortedWith(compareBy<MediaFile> { !it.isDirectory }.thenBy { it.name.lowercase(Locale.getDefault()) })
             "Size" -> files.sortedByDescending { it.size }
             else -> files.sortedWith(compareBy<MediaFile> { !it.isDirectory }.thenByDescending { it.date })
         }
         leftFiles = sorted(loadedLeft)
         rightFiles = sorted(loadedRight)
+        leftSelected = leftSelected.intersect(leftFiles.map { it.uri }.toSet())
+        rightSelected = rightSelected.intersect(rightFiles.map { it.uri }.toSet())
     }
 
     fun goUp(fromLeft: Boolean) {
@@ -441,9 +447,10 @@ fun DualPaneFileManagerScreen(modifier: Modifier = Modifier) {
             if (currentId == rootId) return
             val parentId = currentId.substringBeforeLast('/', rootId).ifBlank { rootId }
             val parent = DocumentsContract.buildDocumentUriUsingTree(tree, parentId)
-            if (fromLeft) leftFolder = parent else rightFolder = parent
+            if (fromLeft) { leftFolder = parent; leftSelected = emptySet() }
+            else { rightFolder = parent; rightSelected = emptySet() }
             savePane(if (fromLeft) "left" else "right", tree, parent)
-            if (fromLeft) leftSelected = null else rightSelected = null
+            activePane = if (fromLeft) "LEFT" else "RIGHT"
             refresh++
         } catch (_: Exception) {
             Toast.makeText(context, "Unable to open parent folder.", Toast.LENGTH_SHORT).show()
@@ -451,88 +458,152 @@ fun DualPaneFileManagerScreen(modifier: Modifier = Modifier) {
     }
 
     suspend fun transfer(fromLeft: Boolean, move: Boolean) {
-        val source = if (fromLeft) leftSelected else rightSelected
+        val selected = if (fromLeft) leftSelected else rightSelected
+        val sources = if (fromLeft) leftFiles.filter { it.uri in selected && !it.isDirectory }
+                      else rightFiles.filter { it.uri in selected && !it.isDirectory }
         val sourceParent = if (fromLeft) leftFolder else rightFolder
         val destination = if (fromLeft) rightFolder else leftFolder
-        if (source == null || sourceParent == null || destination == null) {
-            Toast.makeText(context, "Choose a file and make sure both folders are open.", Toast.LENGTH_SHORT).show(); return
+        if (sources.isEmpty() || sourceParent == null || destination == null) {
+            Toast.makeText(context, "Select one or more files and open both folders.", Toast.LENGTH_SHORT).show()
+            return
         }
-        val result = withContext(Dispatchers.IO) {
-            try {
-                if (move) DocumentsContract.moveDocument(resolver, source, sourceParent, destination)
-                else DocumentsContract.copyDocument(resolver, source, destination)
-            } catch (_: Exception) { null }
+        val completed = withContext(Dispatchers.IO) {
+            var count = 0
+            for (file in sources) {
+                try {
+                    val result = if (move) DocumentsContract.moveDocument(resolver, file.uri, sourceParent, destination)
+                                 else DocumentsContract.copyDocument(resolver, file.uri, destination)
+                    if (result != null) count++
+                } catch (_: Exception) { /* Continue with the remaining files. */ }
+            }
+            count
         }
-        if (result != null) {
-            leftSelected = null; rightSelected = null; refresh++
-            Toast.makeText(context, if (move) "File moved." else "File copied.", Toast.LENGTH_SHORT).show()
-        } else Toast.makeText(context, "This folder provider does not support that operation.", Toast.LENGTH_LONG).show()
+        if (fromLeft) leftSelected = emptySet() else rightSelected = emptySet()
+        if (completed > 0) refresh++
+        val action = if (move) "moved" else "copied"
+        Toast.makeText(context, "$completed of ${sources.size} file(s) $action.", Toast.LENGTH_LONG).show()
     }
 
-    Column(modifier.fillMaxSize().padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    val leftPath = remember(leftFolder, leftTree) {
+        try { if (leftFolder == null) "No folder selected" else DocumentsContract.getDocumentId(leftFolder!!).substringAfterLast('/') }
+        catch (_: Exception) { "Left folder" }
+    }
+    val rightPath = remember(rightFolder, rightTree) {
+        try { if (rightFolder == null) "No folder selected" else DocumentsContract.getDocumentId(rightFolder!!).substringAfterLast('/') }
+        catch (_: Exception) { "Right folder" }
+    }
+
+    Column(modifier.fillMaxSize().padding(10.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("DUAL-PANE FILE MANAGER", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
-            Text("Change layout in Settings", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
+            Column(Modifier.weight(1f)) {
+                Text("DEC FILE MANAGER", fontWeight = FontWeight.ExtraBold, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+                Text("Two locations • select and transfer files", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
+            }
+            Box {
+                TextButton(onClick = { sortMenu = true }) { Text("Sort: $sortBy", fontSize = 11.sp) }
+                DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
+                    listOf("Name", "Date", "Size").forEach { option ->
+                        DropdownMenuItem(text = { Text(option) }, onClick = {
+                            sortBy = option
+                            preferences.edit().putString("sort_by", option).apply()
+                            sortMenu = false
+                        })
+                    }
+                }
+            }
+            IconButton(onClick = { refresh++ }) { Text("↻", fontSize = 22.sp) }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { leftPicker.launch(null) }, modifier = Modifier.weight(1f)) { Text("Left folder", fontSize = 11.sp) }
-            Button(onClick = { rightPicker.launch(null) }, modifier = Modifier.weight(1f)) { Text("Right folder", fontSize = 11.sp) }
+        Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+            Button(onClick = { activePane = "LEFT"; leftPicker.launch(leftTree) }, modifier = Modifier.weight(1f)) { Text("Open left folder", fontSize = 10.sp) }
+            Button(onClick = { activePane = "RIGHT"; rightPicker.launch(rightTree) }, modifier = Modifier.weight(1f)) { Text("Open right folder", fontSize = 10.sp) }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { scope.launch { transfer(true, false) } }, enabled = leftSelected != null && rightFolder != null, modifier = Modifier.weight(1f)) { Text("Copy →", fontSize = 11.sp) }
-            OutlinedButton(onClick = { scope.launch { transfer(true, true) } }, enabled = leftSelected != null && rightFolder != null, modifier = Modifier.weight(1f)) { Text("Move →", fontSize = 11.sp) }
-            OutlinedButton(onClick = { scope.launch { transfer(false, false) } }, enabled = rightSelected != null && leftFolder != null, modifier = Modifier.weight(1f)) { Text("← Copy", fontSize = 11.sp) }
-            OutlinedButton(onClick = { scope.launch { transfer(false, true) } }, enabled = rightSelected != null && leftFolder != null, modifier = Modifier.weight(1f)) { Text("← Move", fontSize = 11.sp) }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            OutlinedButton(onClick = { scope.launch { transfer(true, false) } }, enabled = leftSelected.isNotEmpty() && rightFolder != null, modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 3.dp)) { Text("Copy →", fontSize = 10.sp) }
+            OutlinedButton(onClick = { scope.launch { transfer(true, true) } }, enabled = leftSelected.isNotEmpty() && rightFolder != null, modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 3.dp)) { Text("Move →", fontSize = 10.sp) }
+            OutlinedButton(onClick = { scope.launch { transfer(false, false) } }, enabled = rightSelected.isNotEmpty() && leftFolder != null, modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 3.dp)) { Text("← Copy", fontSize = 10.sp) }
+            OutlinedButton(onClick = { scope.launch { transfer(false, true) } }, enabled = rightSelected.isNotEmpty() && leftFolder != null, modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 3.dp)) { Text("← Move", fontSize = 10.sp) }
         }
         Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            DualPaneColumn("LEFT", leftFiles, leftSelected, { leftSelected = it }, { file ->
-                if (file.isDirectory && leftTree != null) { leftFolder = file.uri; savePane("left", leftTree!!, file.uri); leftSelected = null; refresh++ }
+            DualPaneColumn("LEFT", leftPath, leftFiles, leftSelected, activePane == "LEFT", { activePane = "LEFT" }, { uri -> leftSelected = if (uri in leftSelected) leftSelected - uri else leftSelected + uri }, { file ->
+                activePane = "LEFT"
+                if (file.isDirectory && leftTree != null) { leftFolder = file.uri; savePane("left", leftTree!!, file.uri); leftSelected = emptySet(); refresh++ }
                 else openMediaFile(context, file)
-            }, { goUp(true) }, Modifier.weight(1f))
+            }, { activePane = "LEFT"; goUp(true) }, Modifier.weight(1f))
             VerticalDivider()
-            DualPaneColumn("RIGHT", rightFiles, rightSelected, { rightSelected = it }, { file ->
-                if (file.isDirectory && rightTree != null) { rightFolder = file.uri; savePane("right", rightTree!!, file.uri); rightSelected = null; refresh++ }
+            DualPaneColumn("RIGHT", rightPath, rightFiles, rightSelected, activePane == "RIGHT", { activePane = "RIGHT" }, { uri -> rightSelected = if (uri in rightSelected) rightSelected - uri else rightSelected + uri }, { file ->
+                activePane = "RIGHT"
+                if (file.isDirectory && rightTree != null) { rightFolder = file.uri; savePane("right", rightTree!!, file.uri); rightSelected = emptySet(); refresh++ }
                 else openMediaFile(context, file)
-            }, { goUp(false) }, Modifier.weight(1f))
+            }, { activePane = "RIGHT"; goUp(false) }, Modifier.weight(1f))
         }
-        Text("Select one file, then copy or move it to the folder open in the opposite pane. Android folder providers may restrict transfers.", fontSize = 10.sp, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.65f))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("${leftSelected.size} selected on left", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
+            TextButton(onClick = { if (activePane == "LEFT") leftSelected = emptySet() else rightSelected = emptySet() }, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("Clear active selection", fontSize = 10.sp) }
+            Text("${rightSelected.size} selected on right", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
+        }
+        Text("Tap a folder to open it. Tap files to select multiple items, then use the transfer arrows. Some Android folder providers restrict copy or move.", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
     }
 }
 
 @Composable
 fun DualPaneColumn(
     label: String,
+    path: String,
     files: List<MediaFile>,
-    selected: Uri?,
-    onSelect: (Uri?) -> Unit,
+    selected: Set<Uri>,
+    active: Boolean,
+    onActivate: () -> Unit,
+    onSelect: (Uri) -> Unit,
     onOpen: (MediaFile) -> Unit,
     onUp: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Column(modifier.fillMaxHeight().background(MaterialTheme.colorScheme.surface, RoundedCornerShape(10.dp)).padding(5.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text(label, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-            TextButton(onClick = onUp, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) { Text("Up", fontSize = 10.sp) }
+    Column(
+        modifier.fillMaxHeight()
+            .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(10.dp))
+            .padding(5.dp)
+            .clickable { onActivate() }
+    ) {
+        Column(
+            Modifier.fillMaxWidth()
+                .background(if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.13f) else MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(7.dp))
+                .padding(horizontal = 6.dp, vertical = 5.dp)
+        ) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(if (active) "● $label" else label, fontWeight = FontWeight.Bold, fontSize = 12.sp, color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+                TextButton(onClick = onUp, contentPadding = PaddingValues(horizontal = 3.dp, vertical = 0.dp)) { Text("↑ Up", fontSize = 10.sp) }
+            }
+            Text(path, fontSize = 9.sp, maxLines = 1, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
+            Text("${files.size} items • ${selected.size} selected", fontSize = 9.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
         }
-        Text("${files.size} items", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
         if (files.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Choose folder", fontSize = 11.sp) }
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Open a folder", fontSize = 11.sp, color = Color.Gray) }
         } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(3.dp), modifier = Modifier.weight(1f)) {
                 items(files, key = { it.uri.toString() }) { file ->
-                    val isSelected = selected == file.uri
+                    val isSelected = file.uri in selected
                     Card(
                         modifier = Modifier.fillMaxWidth().clickable {
-                            if (file.isDirectory) onOpen(file) else onSelect(if (isSelected) null else file.uri)
+                            onActivate()
+                            if (file.isDirectory) onOpen(file) else onSelect(file.uri)
                         },
+                        shape = RoundedCornerShape(7.dp),
                         colors = CardDefaults.cardColors(containerColor = if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceVariant)
                     ) {
-                        Column(Modifier.padding(6.dp)) {
-                            Text(if (file.isDirectory) "📁 ${file.name}" else displayFileName(LocalContext.current, file.name), fontSize = 11.sp, maxLines = 2, fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal)
-                            if (!file.isDirectory) Text(formatFileSize(file.size), fontSize = 9.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
+                        Row(Modifier.padding(horizontal = 5.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(if (file.isDirectory) "📁" else when (file.category) { "Images" -> "🖼"; "Videos" -> "▶"; "Audio" -> "♫"; else -> "📄" }, fontSize = 17.sp)
+                            Spacer(Modifier.width(5.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(displayFileName(LocalContext.current, file.name), fontSize = 10.sp, maxLines = 2, fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium)
+                                if (!file.isDirectory) Text(formatFileSize(file.size), fontSize = 8.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f))
+                            }
+                            if (isSelected) Text("✓", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                         }
                     }
                 }
+            }
+            TextButton(onClick = { files.filterNot { it.isDirectory }.forEach { onSelect(it.uri) } }, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(vertical = 1.dp)) {
+                Text(if (selected.size == files.count { !it.isDirectory } && selected.isNotEmpty()) "Select all / toggle" else "Select all files", fontSize = 9.sp)
             }
         }
     }
