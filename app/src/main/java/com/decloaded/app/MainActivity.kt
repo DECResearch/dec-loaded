@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
+import android.util.Log
 import android.os.Build
 import android.os.Bundle
 import android.provider.DocumentsContract
@@ -38,13 +39,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
+private const val TAG = "DECLoaded"
 private val DeepTeal = Color(0xFF073F43)
 private val Navy = Color(0xFF071B55)
 private val Orange = Color(0xFFFFA726)
@@ -390,6 +395,8 @@ fun DualPaneFileManagerScreen(modifier: Modifier = Modifier) {
     var sortBy by remember { mutableStateOf(preferences.getString("sort_by", "Date") ?: "Date") }
     val scope = rememberCoroutineScope()
 
+    val transferController = remember { TransferController() }
+
     fun savePane(side: String, tree: Uri, folder: Uri) {
         if (preferences.getBoolean("remember_folders", true)) {
             preferences.edit().putString("${side}_tree_uri", tree.toString())
@@ -426,13 +433,8 @@ fun DualPaneFileManagerScreen(modifier: Modifier = Modifier) {
     LaunchedEffect(leftTree, leftFolder, rightTree, rightFolder, refresh, sortBy) {
         val loadedLeft = withContext(Dispatchers.IO) { if (leftTree != null && leftFolder != null) loadFolderFiles(context, leftTree!!, leftFolder!!, "All") else emptyList() }
         val loadedRight = withContext(Dispatchers.IO) { if (rightTree != null && rightFolder != null) loadFolderFiles(context, rightTree!!, rightFolder!!, "All") else emptyList() }
-        fun sorted(files: List<MediaFile>) = when (sortBy) {
-            "Name" -> files.sortedWith(compareBy<MediaFile> { !it.isDirectory }.thenBy { it.name.lowercase(Locale.getDefault()) })
-            "Size" -> files.sortedByDescending { it.size }
-            else -> files.sortedWith(compareBy<MediaFile> { !it.isDirectory }.thenByDescending { it.date })
-        }
-        leftFiles = sorted(loadedLeft)
-        rightFiles = sorted(loadedRight)
+        leftFiles = sortFiles(loadedLeft, sortBy)
+        rightFiles = sortFiles(loadedRight, sortBy)
         leftSelected = leftSelected.intersect(leftFiles.map { it.uri }.toSet())
         rightSelected = rightSelected.intersect(rightFiles.map { it.uri }.toSet())
     }
@@ -457,31 +459,21 @@ fun DualPaneFileManagerScreen(modifier: Modifier = Modifier) {
         }
     }
 
-    suspend fun transfer(fromLeft: Boolean, move: Boolean) {
+    fun transfer(fromLeft: Boolean, move: Boolean) {
         val selected = if (fromLeft) leftSelected else rightSelected
         val sources = if (fromLeft) leftFiles.filter { it.uri in selected && !it.isDirectory }
                       else rightFiles.filter { it.uri in selected && !it.isDirectory }
         val sourceParent = if (fromLeft) leftFolder else rightFolder
-        val destination = if (fromLeft) rightFolder else leftFolder
-        if (sources.isEmpty() || sourceParent == null || destination == null) {
+        val destFolder = if (fromLeft) rightFolder else leftFolder
+        val destTree = if (fromLeft) rightTree else leftTree
+        if (sources.isEmpty() || sourceParent == null || destFolder == null || destTree == null) {
             Toast.makeText(context, "Select one or more files and open both folders.", Toast.LENGTH_SHORT).show()
             return
         }
-        val completed = withContext(Dispatchers.IO) {
-            var count = 0
-            for (file in sources) {
-                try {
-                    val result = if (move) DocumentsContract.moveDocument(resolver, file.uri, sourceParent, destination)
-                                 else DocumentsContract.copyDocument(resolver, file.uri, destination)
-                    if (result != null) count++
-                } catch (_: Exception) { /* Continue with the remaining files. */ }
-            }
-            count
+        transferController.begin(scope, context, TransferRequest(sources, sourceParent, destTree, destFolder, move)) {
+            if (fromLeft) leftSelected = emptySet() else rightSelected = emptySet()
+            refresh++
         }
-        if (fromLeft) leftSelected = emptySet() else rightSelected = emptySet()
-        if (completed > 0) refresh++
-        val action = if (move) "moved" else "copied"
-        Toast.makeText(context, "$completed of ${sources.size} file(s) $action.", Toast.LENGTH_LONG).show()
     }
 
     val leftPath = remember(leftFolder, leftTree) {
@@ -492,6 +484,8 @@ fun DualPaneFileManagerScreen(modifier: Modifier = Modifier) {
         try { if (rightFolder == null) "No folder selected" else DocumentsContract.getDocumentId(rightFolder!!).substringAfterLast('/') }
         catch (_: Exception) { "Right folder" }
     }
+
+    TransferDialogs(transferController)
 
     Column(modifier.fillMaxSize().padding(10.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -528,13 +522,13 @@ fun DualPaneFileManagerScreen(modifier: Modifier = Modifier) {
                 activePane = "LEFT"
                 if (file.isDirectory && leftTree != null) { leftFolder = file.uri; savePane("left", leftTree!!, file.uri); leftSelected = emptySet(); refresh++ }
                 else openMediaFile(context, file)
-            }, { activePane = "LEFT"; goUp(true) }, Modifier.weight(1f))
+            }, { activePane = "LEFT"; goUp(true) }, Modifier.weight(1f), onSetSelection = { leftSelected = it })
             VerticalDivider()
             DualPaneColumn("RIGHT", rightPath, rightFiles, rightSelected, activePane == "RIGHT", { activePane = "RIGHT" }, { uri -> rightSelected = if (uri in rightSelected) rightSelected - uri else rightSelected + uri }, { file ->
                 activePane = "RIGHT"
                 if (file.isDirectory && rightTree != null) { rightFolder = file.uri; savePane("right", rightTree!!, file.uri); rightSelected = emptySet(); refresh++ }
                 else openMediaFile(context, file)
-            }, { activePane = "RIGHT"; goUp(false) }, Modifier.weight(1f))
+            }, { activePane = "RIGHT"; goUp(false) }, Modifier.weight(1f), onSetSelection = { rightSelected = it })
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text("${leftSelected.size} selected on left", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f))
@@ -556,7 +550,8 @@ fun DualPaneColumn(
     onSelect: (Uri) -> Unit,
     onOpen: (MediaFile) -> Unit,
     onUp: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onSetSelection: (Set<Uri>) -> Unit = {}
 ) {
     Column(
         modifier.fillMaxHeight()
@@ -602,8 +597,10 @@ fun DualPaneColumn(
                     }
                 }
             }
-            TextButton(onClick = { files.filterNot { it.isDirectory }.forEach { onSelect(it.uri) } }, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(vertical = 1.dp)) {
-                Text(if (selected.size == files.count { !it.isDirectory } && selected.isNotEmpty()) "Select all / toggle" else "Select all files", fontSize = 9.sp)
+            val selectable = files.filterNot { it.isDirectory }.map { it.uri }.toSet()
+            val allSelected = selectable.isNotEmpty() && selected.containsAll(selectable)
+            TextButton(onClick = { onSetSelection(if (allSelected) emptySet() else selectable) }, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(vertical = 1.dp)) {
+                Text(if (allSelected) "Clear selection" else "Select all files", fontSize = 9.sp)
             }
         }
     }
@@ -621,6 +618,9 @@ fun SinglePaneFileManagerScreen(modifier: Modifier = Modifier) {
     var selectedFiles by remember { mutableStateOf(setOf<Uri>()) }
     var displayedFiles by remember { mutableStateOf(emptyList<MediaFile>()) }
     var permissionGranted by remember { mutableStateOf(hasMediaPermission(context)) }
+    var accessKey by remember { mutableIntStateOf(0) }
+    val fullMediaAccess = remember(accessKey) { grantedMediaCategories(context).size == 3 }
+    var pendingDelete by remember { mutableStateOf<List<MediaFile>?>(null) }
     var sortBy by remember { mutableStateOf("Date") }
     var sortMenu by remember { mutableStateOf(false) }
     var reloadKey by remember { mutableIntStateOf(0) }
@@ -629,26 +629,18 @@ fun SinglePaneFileManagerScreen(modifier: Modifier = Modifier) {
     var renameTarget by remember { mutableStateOf<MediaFile?>(null) }
     var renameText by remember { mutableStateOf("") }
     val coroutineScope = rememberCoroutineScope()
+    val transferController = remember { TransferController() }
     val selectedFolderFiles = displayedFiles.filter {
         it.uri in selectedFiles && it.source == "folder" && !it.isDirectory
     }
 
-    val permissions = remember {
-        if (Build.VERSION.SDK_INT >= 33) {
-            arrayOf(
-                Manifest.permission.READ_MEDIA_IMAGES,
-                Manifest.permission.READ_MEDIA_VIDEO,
-                Manifest.permission.READ_MEDIA_AUDIO
-            )
-        } else {
-            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
-        }
-    }
+    val permissions = remember { requiredMediaPermissions() }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         permissionGranted = hasMediaPermission(context)
+        accessKey++
     }
 
     val folderPicker = rememberLauncherForActivityResult(
@@ -711,40 +703,14 @@ fun SinglePaneFileManagerScreen(modifier: Modifier = Modifier) {
                 if (sources.isEmpty() || sourceParent == null || operation == null) {
                     Toast.makeText(context, "Select accessible files first.", Toast.LENGTH_SHORT).show()
                 } else {
-                    coroutineScope.launch {
-                        val completed = withContext(Dispatchers.IO) {
-                            var count = 0
-                            for (file in sources) {
-                                try {
-                                    val result = if (operation == "Move") {
-                                        DocumentsContract.moveDocument(
-                                            resolver,
-                                            file.uri,
-                                            sourceParent,
-                                            destinationDocument
-                                        )
-                                    } else {
-                                        DocumentsContract.copyDocument(
-                                            resolver,
-                                            file.uri,
-                                            destinationDocument
-                                        )
-                                    }
-                                    if (result != null) count++
-                                } catch (_: Exception) {
-                                    // Providers can refuse copy or move for protected files.
-                                }
-                            }
-                            count
-                        }
+                    preferences.edit().remove("pending_file_operation").apply()
+                    transferController.begin(
+                        coroutineScope,
+                        context,
+                        TransferRequest(sources, sourceParent, destinationTree, destinationDocument, operation == "Move")
+                    ) {
                         selectedFiles = emptySet()
                         reloadKey++
-                        preferences.edit().remove("pending_file_operation").apply()
-                        Toast.makeText(
-                            context,
-                            "$operation completed for $completed of ${sources.size} file(s).",
-                            Toast.LENGTH_LONG
-                        ).show()
                     }
                 }
             } catch (_: Exception) {
@@ -765,7 +731,9 @@ fun SinglePaneFileManagerScreen(modifier: Modifier = Modifier) {
         if (result.resultCode == Activity.RESULT_OK) {
             selectedFiles = emptySet()
             reloadKey++
-            Toast.makeText(context, "Selected media deleted.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "Android confirmed the deletion.", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(context, "Deletion cancelled. No files were changed.", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -792,11 +760,15 @@ fun SinglePaneFileManagerScreen(modifier: Modifier = Modifier) {
             }
         }
 
-        if (!permissionGranted) permissionLauncher.launch(permissions)
+        if (!permissionGranted && !preferences.getBoolean("media_permission_prompted", false)) {
+            preferences.edit().putBoolean("media_permission_prompted", true).apply()
+            permissionLauncher.launch(permissions)
+        }
     }
 
     LaunchedEffect(
         permissionGranted,
+        accessKey,
         selectedFilter,
         sortBy,
         reloadKey,
@@ -819,17 +791,7 @@ fun SinglePaneFileManagerScreen(modifier: Modifier = Modifier) {
 
             val unique = combined.distinctBy { it.uri.toString() }
 
-            when (sortBy) {
-                "Name" -> unique.sortedWith(
-                    compareBy<MediaFile> { !it.isDirectory }
-                        .thenBy { it.name.lowercase(Locale.getDefault()) }
-                )
-                "Size" -> unique.sortedByDescending { it.size }
-                else -> unique.sortedWith(
-                    compareBy<MediaFile> { !it.isDirectory }
-                        .thenByDescending { it.date }
-                )
-            }
+            sortFiles(unique, sortBy)
         }
 
         displayedFiles = loaded
@@ -858,58 +820,68 @@ fun SinglePaneFileManagerScreen(modifier: Modifier = Modifier) {
         }
     }
 
-    fun deleteSelected() {
-        val targets = displayedFiles.filter {
-            it.uri in selectedFiles && !it.isDirectory
-        }
-        if (targets.isEmpty()) return
-
-        val folderTargets = targets.filter { it.source == "folder" }
-        val mediaTargets = targets.filter { it.source == "media" }
-
-        var folderDeleted = 0
-        folderTargets.forEach { file ->
-            try {
-                if (DocumentsContract.deleteDocument(resolver, file.uri)) folderDeleted++
-            } catch (_: Exception) {
-                // A provider may refuse deletion; keep processing other selected files.
-            }
-        }
-
-        if (mediaTargets.isEmpty()) {
-            selectedFiles = emptySet()
-            reloadKey++
-            Toast.makeText(
-                context,
-                "$folderDeleted folder item(s) deleted.",
-                Toast.LENGTH_SHORT
-            ).show()
-            return
-        }
-
+    suspend fun requestMediaDeletion(mediaTargets: List<MediaFile>) {
+        val uris = mediaTargets.map { it.uri }
         try {
             if (Build.VERSION.SDK_INT >= 30) {
-                val request = MediaStore.createDeleteRequest(
-                    resolver,
-                    mediaTargets.map { it.uri }
-                )
-                deleteLauncher.launch(
-                    IntentSenderRequest.Builder(request.intentSender).build()
-                )
+                val request = MediaStore.createDeleteRequest(resolver, uris)
+                deleteLauncher.launch(IntentSenderRequest.Builder(request.intentSender).build())
             } else {
-                mediaTargets.forEach { resolver.delete(it.uri, null, null) }
+                val deleted = withContext(Dispatchers.IO) {
+                    uris.count { uri ->
+                        try {
+                            resolver.delete(uri, null, null) > 0
+                        } catch (e: SecurityException) {
+                            Log.w(TAG, "Delete refused for $uri: ${e.message}")
+                            false
+                        }
+                    }
+                }
                 selectedFiles = emptySet()
                 reloadKey++
-                Toast.makeText(context, "Delete request completed.", Toast.LENGTH_SHORT).show()
+                val blocked = uris.size - deleted
+                Toast.makeText(
+                    context,
+                    "$deleted of ${uris.size} media file(s) deleted." +
+                        if (blocked > 0) " Android blocked $blocked file(s) that belong to other apps." else "",
+                    Toast.LENGTH_LONG
+                ).show()
             }
-        } catch (_: SecurityException) {
-            Toast.makeText(
-                context,
-                "Android could not authorise deletion. Please try again.",
-                Toast.LENGTH_LONG
-            ).show()
-        } catch (_: Exception) {
-            Toast.makeText(context, "Unable to delete selected files.", Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            Log.w(TAG, "Media deletion request failed", e)
+            Toast.makeText(context, "Unable to delete selected media: ${e.message ?: "unknown error"}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    fun performDelete(targets: List<MediaFile>) {
+        val folderTargets = targets.filter { it.source == "folder" }
+        val mediaTargets = targets.filter { it.source == "media" }
+        coroutineScope.launch {
+            if (folderTargets.isNotEmpty()) {
+                val failed = withContext(Dispatchers.IO) {
+                    folderTargets.filterNot { file ->
+                        try {
+                            DocumentsContract.deleteDocument(resolver, file.uri)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Provider refused deletion of ${file.name}: ${e.message}")
+                            false
+                        }
+                    }
+                }
+                val deleted = folderTargets.size - failed.size
+                Toast.makeText(
+                    context,
+                    "$deleted file(s) deleted." +
+                        if (failed.isNotEmpty()) " ${failed.size} could not be deleted by the storage provider." else "",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            if (mediaTargets.isEmpty()) {
+                selectedFiles = emptySet()
+                reloadKey++
+            } else {
+                requestMediaDeletion(mediaTargets)
+            }
         }
     }
 
@@ -1009,9 +981,12 @@ fun SinglePaneFileManagerScreen(modifier: Modifier = Modifier) {
             }
         }
 
-        if (!permissionGranted) {
+        if (!fullMediaAccess) {
             TextButton(onClick = { permissionLauncher.launch(permissions) }) {
-                Text("Grant media access to include phone photos, videos and audio")
+                Text(
+                    if (permissionGranted) "Some media types are not accessible. Tap to review media access."
+                    else "Grant media access to include phone photos, videos and audio"
+                )
             }
         }
 
@@ -1078,7 +1053,9 @@ fun SinglePaneFileManagerScreen(modifier: Modifier = Modifier) {
                                 Text("Move")
                             }
                         }
-                        TextButton(onClick = { deleteSelected() }) {
+                        TextButton(onClick = {
+                            pendingDelete = displayedFiles.filter { it.uri in selectedFiles && !it.isDirectory }
+                        }) {
                             Text("Delete", color = Color.Red)
                         }
                     }
@@ -1139,6 +1116,36 @@ fun SinglePaneFileManagerScreen(modifier: Modifier = Modifier) {
                 }
             }
         }
+    }
+
+    TransferDialogs(transferController)
+
+    val deleteTargets = pendingDelete
+    if (deleteTargets != null) {
+        val folderCount = deleteTargets.count { it.source == "folder" }
+        val mediaCount = deleteTargets.size - folderCount
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("Delete ${deleteTargets.size} file(s)?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Total size: ${formatFileSize(deleteTargets.sumOf { it.size })}")
+                    if (folderCount > 0) {
+                        Text("$folderCount file(s) opened through folder access will be deleted permanently. DEC Loaded cannot recover them.")
+                    }
+                    if (mediaCount > 0) {
+                        Text("$mediaCount media file(s) will be sent to Android, which will ask you to confirm.")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDelete = null
+                    performDelete(deleteTargets)
+                }) { Text("Delete", color = Color.Red) }
+            },
+            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("Cancel") } }
+        )
     }
 
     val targetToRename = renameTarget
@@ -1301,7 +1308,7 @@ fun MediaThumbnail(file: MediaFile) {
             modifier = Modifier
                 .size(58.dp)
                 .background(
-                    if (file.isDirectory) Color(0xFFE5F0EF) else Color(0xFFFFF0D9),
+                    if (file.isDirectory) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f) else Orange.copy(alpha = 0.18f),
                     RoundedCornerShape(10.dp)
                 ),
             contentAlignment = Alignment.Center
@@ -1311,23 +1318,40 @@ fun MediaThumbnail(file: MediaFile) {
     }
 }
 
-fun hasMediaPermission(context: Context): Boolean {
-    val permissions =
-        if (Build.VERSION.SDK_INT >= 33) {
-            listOf(
-                Manifest.permission.READ_MEDIA_IMAGES,
-                Manifest.permission.READ_MEDIA_VIDEO,
-                Manifest.permission.READ_MEDIA_AUDIO
-            )
-        } else {
-            listOf(Manifest.permission.READ_EXTERNAL_STORAGE)
-        }
+private const val PERMISSION_VISUAL_USER_SELECTED = "android.permission.READ_MEDIA_VISUAL_USER_SELECTED"
 
-    return permissions.any {
-        ContextCompat.checkSelfPermission(context, it) ==
-            PackageManager.PERMISSION_GRANTED
+fun requiredMediaPermissions(): Array<String> = when {
+    Build.VERSION.SDK_INT >= 34 -> arrayOf(
+        Manifest.permission.READ_MEDIA_IMAGES,
+        Manifest.permission.READ_MEDIA_VIDEO,
+        Manifest.permission.READ_MEDIA_AUDIO,
+        PERMISSION_VISUAL_USER_SELECTED
+    )
+    Build.VERSION.SDK_INT >= 33 -> arrayOf(
+        Manifest.permission.READ_MEDIA_IMAGES,
+        Manifest.permission.READ_MEDIA_VIDEO,
+        Manifest.permission.READ_MEDIA_AUDIO
+    )
+    else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+}
+
+/** Media categories ("Images", "Videos", "Audio") this app may currently read through MediaStore. */
+fun grantedMediaCategories(context: Context): Set<String> {
+    fun granted(permission: String) =
+        ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+    return when {
+        Build.VERSION.SDK_INT >= 33 -> buildSet {
+            val partialVisual = Build.VERSION.SDK_INT >= 34 && granted(PERMISSION_VISUAL_USER_SELECTED)
+            if (granted(Manifest.permission.READ_MEDIA_IMAGES) || partialVisual) add("Images")
+            if (granted(Manifest.permission.READ_MEDIA_VIDEO) || partialVisual) add("Videos")
+            if (granted(Manifest.permission.READ_MEDIA_AUDIO)) add("Audio")
+        }
+        granted(Manifest.permission.READ_EXTERNAL_STORAGE) -> setOf("Images", "Videos", "Audio")
+        else -> emptySet()
     }
 }
+
+fun hasMediaPermission(context: Context): Boolean = grantedMediaCategories(context).isNotEmpty()
 
 fun loadMediaFiles(context: Context, filter: String): List<MediaFile> {
     val resolver = context.contentResolver
@@ -1353,7 +1377,10 @@ fun loadMediaFiles(context: Context, filter: String): List<MediaFile> {
         MediaStore.MediaColumns.MIME_TYPE
     )
 
+    val allowedCategories = grantedMediaCategories(context)
+
     for ((collectionUri, category) in collections) {
+        if (category !in allowedCategories) continue
         try {
             resolver.query(
                 collectionUri,
@@ -1385,8 +1412,9 @@ fun loadMediaFiles(context: Context, filter: String): List<MediaFile> {
                     )
                 }
             }
-        } catch (_: Exception) {
-            // Continue loading other media categories.
+        } catch (e: Exception) {
+            // Continue loading other media categories, but leave a trace for debugging.
+            Log.w(TAG, "MediaStore query failed for $category: ${e.message}")
         }
     }
 
@@ -1400,6 +1428,8 @@ fun loadFolderFiles(
     filter: String
 ): List<MediaFile> {
     val results = mutableListOf<MediaFile>()
+    val showHidden = context.getSharedPreferences("dec_loaded_settings", Context.MODE_PRIVATE)
+        .getBoolean("show_hidden", false)
 
     try {
         val parentDocumentId = DocumentsContract.getDocumentId(folderUri)
@@ -1435,7 +1465,6 @@ fun loadFolderFiles(
                 val mime = cursor.getString(mimeColumn) ?: "*/*"
                 val isDirectory = mime == DocumentsContract.Document.MIME_TYPE_DIR
                 val category = if (isDirectory) "Folders" else classifyFile(name, mime)
-                val showHidden = context.getSharedPreferences("dec_loaded_settings", Context.MODE_PRIVATE).getBoolean("show_hidden", false)
                 if (!showHidden && name.startsWith(".")) continue
 
                 if (filter != "All" && filter != category) continue
@@ -1456,8 +1485,9 @@ fun loadFolderFiles(
                 )
             }
         }
-    } catch (_: Exception) {
+    } catch (e: Exception) {
         // A provider may restrict a folder or return incomplete metadata.
+        Log.w(TAG, "Folder listing failed: ${e.message}")
     }
 
     return results
@@ -1497,7 +1527,6 @@ fun openMediaFile(context: Context, file: MediaFile) {
 
 @Composable
 fun EraserScreen(modifier: Modifier = Modifier) {
-    val context = LocalContext.current
     Column(
         modifier = modifier.fillMaxSize().padding(24.dp),
         verticalArrangement = Arrangement.Center,
@@ -1505,18 +1534,32 @@ fun EraserScreen(modifier: Modifier = Modifier) {
     ) {
         Text("DEC ERASER", color = MaterialTheme.colorScheme.primary, fontSize = 27.sp, fontWeight = FontWeight.ExtraBold)
         Spacer(Modifier.height(12.dp))
-        Text("Choose your cleaning experience.", color = Color.Gray)
+        Text("Three cleaning modes are in development.", color = Color.Gray)
         Spacer(Modifier.height(24.dp))
-        FeatureCard("Sponge", "Review media one item at a time.", "◉") {
-            Toast.makeText(context, "Sponge is being developed.", Toast.LENGTH_SHORT).show()
-        }
+        ComingSoonCard("Sponge", "Review media one item at a time.", "◉")
         Spacer(Modifier.height(12.dp))
-        FeatureCard("SwipeWipe", "Quick swipe-based media review.", "↔") {
-            Toast.makeText(context, "SwipeWipe is being developed.", Toast.LENGTH_SHORT).show()
-        }
+        ComingSoonCard("SwipeWipe", "Category-based media cleaning.", "↔")
         Spacer(Modifier.height(12.dp))
-        FeatureCard("SwipeLit", "Review duplicates and similar media.", "✦") {
-            Toast.makeText(context, "SwipeLit is being developed.", Toast.LENGTH_SHORT).show()
+        ComingSoonCard("SwipeLit", "Duplicates and similar media.", "✦")
+    }
+}
+
+@Composable
+fun ComingSoonCard(title: String, description: String, symbol: String) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+    ) {
+        Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(symbol, color = Orange.copy(alpha = 0.5f), fontSize = 27.sp)
+            Spacer(Modifier.width(16.dp))
+            Column(Modifier.weight(1f)) {
+                Text(title, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(4.dp))
+                Text(description, color = Color.Gray, fontSize = 13.sp)
+            }
+            Text("In development", color = Orange, fontSize = 11.sp, fontWeight = FontWeight.Medium)
         }
     }
 }
@@ -1555,6 +1598,346 @@ fun formatFileSize(size: Long): String {
 }
 
 fun formatDate(timestamp: Long): String {
+    if (timestamp <= 0L) return "Unknown date"
     return SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
         .format(Date(timestamp * 1000))
+}
+
+// ---------------------------------------------------------------------------
+// Shared sorting
+// ---------------------------------------------------------------------------
+
+/** Folders always come first; then the chosen key. */
+fun sortFiles(files: List<MediaFile>, sortBy: String): List<MediaFile> {
+    val foldersFirst = compareBy<MediaFile> { !it.isDirectory }
+    return when (sortBy) {
+        "Name" -> files.sortedWith(foldersFirst.thenBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+        "Size" -> files.sortedWith(foldersFirst.thenByDescending { it.size })
+        else -> files.sortedWith(foldersFirst.thenByDescending { it.date })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transfer engine: copy / move with conflict handling, progress, cancellation
+// and an honest report. Uses the provider's native copy/move when available and
+// falls back to a verified stream copy (e.g. between different storage providers).
+// ---------------------------------------------------------------------------
+
+enum class ConflictPolicy { SKIP, REPLACE, KEEP_BOTH }
+
+data class TransferRequest(
+    val sources: List<MediaFile>,
+    val sourceParent: Uri,
+    val destTree: Uri,
+    val destFolder: Uri,
+    val move: Boolean
+)
+
+data class TransferReport(
+    val succeeded: Int,
+    val skipped: Int,
+    val failed: List<String>,
+    val cancelled: Boolean,
+    val move: Boolean,
+    val total: Int
+)
+
+private class TransferCancelledException : Exception()
+
+private const val COPY_BUFFER_BYTES = 64 * 1024
+
+class TransferController {
+    var pending by mutableStateOf<TransferRequest?>(null)
+        private set
+    var conflictCount by mutableIntStateOf(0)
+        private set
+    var progress by mutableStateOf<Pair<Int, Int>?>(null)
+        private set
+    var report by mutableStateOf<TransferReport?>(null)
+        private set
+
+    private var onFinished: () -> Unit = {}
+    private val cancelFlag = AtomicBoolean(false)
+
+    fun begin(scope: CoroutineScope, context: Context, request: TransferRequest, onFinished: () -> Unit) {
+        if (progress != null) return
+        this.onFinished = onFinished
+        scope.launch {
+            val conflicts = withContext(Dispatchers.IO) { countConflicts(context, request) }
+            if (conflicts == 0) {
+                // Nothing can be overwritten, so keeping both is always safe.
+                start(scope, context, request, ConflictPolicy.KEEP_BOTH)
+            } else {
+                conflictCount = conflicts
+                pending = request
+            }
+        }
+    }
+
+    fun start(scope: CoroutineScope, context: Context, request: TransferRequest, policy: ConflictPolicy) {
+        pending = null
+        cancelFlag.set(false)
+        val total = request.sources.size
+        progress = 0 to total
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                transferDocuments(context, request, policy, { cancelFlag.get() }) { done -> progress = done to total }
+            }
+            progress = null
+            report = result
+            onFinished()
+        }
+    }
+
+    fun cancel() = cancelFlag.set(true)
+    fun dismissPending() { pending = null }
+    fun dismissReport() { report = null }
+}
+
+@Composable
+fun TransferDialogs(controller: TransferController) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    val pending = controller.pending
+    if (pending != null) {
+        AlertDialog(
+            onDismissRequest = { controller.dismissPending() },
+            title = { Text("Name conflicts") },
+            text = {
+                Column {
+                    Text("${controller.conflictCount} of ${pending.sources.size} file(s) already exist in the destination folder.")
+                    Spacer(Modifier.height(8.dp))
+                    TextButton(onClick = { controller.start(scope, context, pending, ConflictPolicy.SKIP) }) { Text("Skip existing files") }
+                    TextButton(onClick = { controller.start(scope, context, pending, ConflictPolicy.REPLACE) }) {
+                        Text("Replace existing files", color = Color.Red)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { controller.start(scope, context, pending, ConflictPolicy.KEEP_BOTH) }) { Text("Keep both") }
+            },
+            dismissButton = { TextButton(onClick = { controller.dismissPending() }) { Text("Cancel") } }
+        )
+    }
+
+    val progress = controller.progress
+    if (progress != null) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Transferring files") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("${progress.first} of ${progress.second} file(s) processed")
+                    LinearProgressIndicator(
+                        progress = { if (progress.second == 0) 0f else progress.first.toFloat() / progress.second },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { controller.cancel() }) { Text("Cancel") } }
+        )
+    }
+
+    val report = controller.report
+    if (report != null) {
+        val verb = if (report.move) "moved" else "copied"
+        AlertDialog(
+            onDismissRequest = { controller.dismissReport() },
+            title = { Text(if (report.cancelled) "Transfer cancelled" else "Transfer finished") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("${report.succeeded} of ${report.total} file(s) $verb.")
+                    if (report.skipped > 0) Text("${report.skipped} skipped.")
+                    if (report.failed.isNotEmpty()) {
+                        Text("${report.failed.size} failed:", color = Color.Red)
+                        report.failed.take(5).forEach { Text("• $it", fontSize = 12.sp) }
+                        if (report.failed.size > 5) Text("…and ${report.failed.size - 5} more.", fontSize = 12.sp)
+                    }
+                    if (report.cancelled) Text("Files already transferred were kept.", fontSize = 12.sp)
+                }
+            },
+            confirmButton = { TextButton(onClick = { controller.dismissReport() }) { Text("OK") } }
+        )
+    }
+}
+
+private fun isSameFolder(a: Uri, b: Uri): Boolean = try {
+    a.authority == b.authority && DocumentsContract.getDocumentId(a) == DocumentsContract.getDocumentId(b)
+} catch (_: IllegalArgumentException) {
+    false
+}
+
+private fun queryChildNames(resolver: android.content.ContentResolver, tree: Uri, folder: Uri): Map<String, Uri> {
+    val result = mutableMapOf<String, Uri>()
+    try {
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getDocumentId(folder))
+        resolver.query(
+            children,
+            arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME
+            ),
+            null, null, null
+        )?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val id = cursor.getString(0) ?: continue
+                val name = cursor.getString(1) ?: continue
+                result[name] = DocumentsContract.buildDocumentUriUsingTree(tree, id)
+            }
+        }
+    } catch (e: Exception) {
+        Log.w(TAG, "Could not list destination folder: ${e.message}")
+    }
+    return result
+}
+
+private fun countConflicts(context: Context, request: TransferRequest): Int {
+    if (isSameFolder(request.sourceParent, request.destFolder)) return 0 // handled safely by the engine
+    val names = queryChildNames(context.contentResolver, request.destTree, request.destFolder).keys
+    return request.sources.count { it.name in names }
+}
+
+fun uniqueName(name: String, taken: Set<String>): String {
+    if (name !in taken) return name
+    val dot = name.lastIndexOf('.')
+    val base = if (dot > 0) name.substring(0, dot) else name
+    val extension = if (dot > 0) name.substring(dot) else ""
+    var index = 1
+    while ("$base ($index)$extension" in taken) index++
+    return "$base ($index)$extension"
+}
+
+private fun providerTransfer(resolver: android.content.ContentResolver, request: TransferRequest, file: MediaFile): Uri? =
+    try {
+        if (request.move) {
+            DocumentsContract.moveDocument(resolver, file.uri, request.sourceParent, request.destFolder)
+        } else {
+            DocumentsContract.copyDocument(resolver, file.uri, request.destFolder)
+        }
+    } catch (e: Exception) {
+        Log.w(TAG, "Provider transfer unavailable for ${file.name}: ${e.message}")
+        null
+    }
+
+private fun streamTransfer(
+    resolver: android.content.ContentResolver,
+    request: TransferRequest,
+    file: MediaFile,
+    isCancelled: () -> Boolean
+): Uri {
+    val mime = if (file.mimeType.isBlank() || file.mimeType == "*/*") "application/octet-stream" else file.mimeType
+    val destination = DocumentsContract.createDocument(resolver, request.destFolder, mime, file.name)
+        ?: throw IOException("The destination refused to create the file")
+    var copied = 0L
+    try {
+        val input = resolver.openInputStream(file.uri) ?: throw IOException("Cannot open the source file")
+        val output = resolver.openOutputStream(destination, "w") ?: throw IOException("Cannot open the destination file")
+        input.use { source ->
+            output.use { sink ->
+                val buffer = ByteArray(COPY_BUFFER_BYTES)
+                while (true) {
+                    if (isCancelled()) throw TransferCancelledException()
+                    val read = source.read(buffer)
+                    if (read < 0) break
+                    sink.write(buffer, 0, read)
+                    copied += read
+                }
+                sink.flush()
+            }
+        }
+        if (file.size > 0 && copied != file.size) {
+            throw IOException("Size mismatch: copied $copied of ${file.size} bytes")
+        }
+    } catch (e: Exception) {
+        // Remove the incomplete destination file so no corrupt copy is left behind.
+        try {
+            DocumentsContract.deleteDocument(resolver, destination)
+        } catch (cleanup: Exception) {
+            Log.w(TAG, "Could not remove partial file: ${cleanup.message}")
+        }
+        throw e
+    }
+    if (request.move && !DocumentsContract.deleteDocument(resolver, file.uri)) {
+        throw IOException("Copied, but the original could not be removed")
+    }
+    return destination
+}
+
+fun transferDocuments(
+    context: Context,
+    request: TransferRequest,
+    policy: ConflictPolicy,
+    isCancelled: () -> Boolean,
+    onProgress: (Int) -> Unit
+): TransferReport {
+    val resolver = context.contentResolver
+    val existing = queryChildNames(resolver, request.destTree, request.destFolder).toMutableMap()
+    val sameFolder = isSameFolder(request.sourceParent, request.destFolder)
+    var succeeded = 0
+    var skipped = 0
+    var cancelled = false
+    val failed = mutableListOf<String>()
+
+    for ((index, file) in request.sources.withIndex()) {
+        if (isCancelled()) {
+            cancelled = true
+            break
+        }
+        try {
+            // Transferring into the folder a file already lives in must never overwrite the source.
+            val effective = when {
+                sameFolder && request.move -> ConflictPolicy.SKIP
+                sameFolder -> ConflictPolicy.KEEP_BOTH
+                else -> policy
+            }
+            var targetName: String? = null
+            var replaceTarget: Uri? = null
+            val clash = existing[file.name]
+            if (clash != null) {
+                when (effective) {
+                    ConflictPolicy.SKIP -> {
+                        skipped++
+                        continue
+                    }
+                    // The old file is removed only after the new one has been transferred safely.
+                    ConflictPolicy.REPLACE -> replaceTarget = clash
+                    ConflictPolicy.KEEP_BOTH -> targetName = uniqueName(file.name, existing.keys)
+                }
+            }
+
+            val newUri = providerTransfer(resolver, request, file) ?: streamTransfer(resolver, request, file, isCancelled)
+
+            var finalName = file.name
+            if (replaceTarget != null) {
+                if (!DocumentsContract.deleteDocument(resolver, replaceTarget)) {
+                    throw IOException("Transferred, but the existing file could not be replaced")
+                }
+                existing.remove(file.name)
+                try {
+                    DocumentsContract.renameDocument(resolver, newUri, file.name)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Could not restore the original name of ${file.name}: ${e.message}")
+                }
+            } else if (targetName != null && targetName != file.name) {
+                try {
+                    DocumentsContract.renameDocument(resolver, newUri, targetName)
+                    finalName = targetName
+                } catch (e: Exception) {
+                    Log.w(TAG, "Could not rename ${file.name} to $targetName: ${e.message}")
+                }
+            }
+            existing[finalName] = newUri
+            succeeded++
+        } catch (_: TransferCancelledException) {
+            cancelled = true
+            break
+        } catch (e: Exception) {
+            failed.add("${file.name}: ${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            onProgress(index + 1)
+        }
+    }
+    return TransferReport(succeeded, skipped, failed, cancelled, request.move, request.sources.size)
 }
